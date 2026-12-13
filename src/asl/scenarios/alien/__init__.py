@@ -1,0 +1,1 @@
+"""Alien spacecraft scenario package."""
