@@ -8,12 +8,22 @@ version = "0.1.0"
 description = "Deterministic simulation environment for continual learning research."
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "fastapi>=0.115",
+    "httpx>=0.28",
+    "pydantic>=2.10",
+    "uvicorn[standard]>=0.32",
+]
+
+[project.scripts]
+asl-server = "asl.server.cli:main"
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "pytest-asyncio>=0.25",
     "ruff>=0.8",
+    "websockets>=14.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -22,6 +32,7 @@ packages = ["src/asl"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
+asyncio_mode = "auto"
 
 [tool.ruff]
 target-version = "py312"
