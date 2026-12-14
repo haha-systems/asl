@@ -94,6 +94,20 @@ def _parse_change(raw: dict[str, Any]) -> StateChange:
     raise ValueError(f"Unsupported StateChange kind {kind!r}.")
 
 
+def _deep_merge_dicts(
+    base: dict[str, Any],
+    override: dict[str, Any],
+) -> dict[str, Any]:
+    """Recursively merge protocol override fields without discarding targets."""
+    merged = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
 def build_preset_intervention(
     req: InterventionRequest,
     *,
@@ -218,15 +232,18 @@ class ExperimentManager:
             if req.reference_experiment_id is not None
             else None
         )
-        protocol = (
-            ExperimentProtocolConfig.model_validate(req.protocol)
-            if req.protocol is not None
-            else (
-                ref_spec.protocol
-                if ref_spec is not None
-                else ExperimentProtocolConfig()
+        if ref_spec is not None and req.protocol is not None:
+            protocol_data = _deep_merge_dicts(
+                ref_spec.protocol.model_dump(),
+                req.protocol,
             )
-        )
+            protocol = ExperimentProtocolConfig.model_validate(protocol_data)
+        elif req.protocol is not None:
+            protocol = ExperimentProtocolConfig.model_validate(req.protocol)
+        elif ref_spec is not None:
+            protocol = ref_spec.protocol
+        else:
+            protocol = ExperimentProtocolConfig()
         seed = req.seed if req.seed is not None else (ref_spec.seed if ref_spec else 42)
         backend_payload = req.backend
         if (
@@ -278,6 +295,9 @@ class ExperimentManager:
                 else "scripted://local"
             ),
             reference_experiment_id=req.reference_experiment_id,
+            reference_experiment_version=(
+                ref_spec.experiment_version if ref_spec is not None else None
+            ),
             event_listener=self._broadcast_event,
         )
         self._runners[runner.run_id] = runner
@@ -360,6 +380,8 @@ class ExperimentManager:
             "observation": last_frame.observation if last_frame else None,
             "predictions_summary": {},
             "predictions": last_frame.predictions if last_frame else [],
+            "baseline_predictions": [],
+            "context_integrity": {},
             "scheduled_interventions": manifest.scheduled_interventions,
             "checkpoints": list(self._store.list_checkpoints(run_id)),
         }

@@ -198,6 +198,18 @@ export function ExperimentsView({
                   mono: true,
                 },
                 {
+                  key: "protocol_ver",
+                  label: "Protocol / Ref Version",
+                  value: `${activeManifest.protocol_version} / ${activeManifest.reference_experiment_version ?? "custom"}`,
+                  mono: true,
+                },
+                {
+                  key: "feedback_policy",
+                  label: "Feedback / Actions",
+                  value: `${activeManifest.prediction_feedback_policy ?? "disabled"} / ${activeManifest.enable_action === false ? "prediction-only" : "actions enabled"}`,
+                  mono: true,
+                },
+                {
                   key: "schema_hash",
                   label: "Response Schema",
                   value: activeManifest.response_schema_hash

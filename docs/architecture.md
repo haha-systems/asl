@@ -33,3 +33,13 @@ Every persisted and streamed event uses the `ExperimentEvent` schema (`schema_ve
 ## 4. Reserved Extension Points
 
 `GraphMemoryView` (`frontend/src/features/memory/`) and `NeuralComputationView` (`frontend/src/features/neural/`), plus event types `graph_retrieval`, `graph_modification`, `neural_intervention`, and `activation_measurement`, are reserved for later Arachne phases and stay explicitly marked unavailable in baseline experiments.
+
+## 5. Experimental Protocol v2 Controls
+
+Protocol v2 (`odyssey_cognitive_v2`, version `2.0.0`) strengthens experimental controls without modifying prompt templates:
+
+- **Mandatory prediction targets (`EvaluationTarget`):** Each target defines `target_id`, `component_id`, `property_name`, `unit`, `kind`, `horizon_ticks`, `tolerance`, and `mandatory`. Missing, duplicate, invalid, and explicitly abstained predictions are recorded explicitly rather than omitted from evaluation.
+- **Deterministic baselines (`BaselinePredictor`):** Persistence and linear extrapolation predictions are generated before each simulation step from causal participant-visible history only. Linear extrapolation reports `unavailable` until two distinct-tick observations exist.
+- **Per-quantity metrics (`PredictionTracker.summary`):** Metrics (MAE, RMSE, mean signed error, directional accuracy, within-tolerance rate, exact-match rate, coverage, abstention rate, calibration, and relative improvement over both baselines) are calculated separately per physical quantity and horizon. Incompatible physical units are never combined into one aggregate MAE.
+- **Prediction feedback policy (`PredictionFeedbackPolicy`):** Defaults to `disabled`. When set to `resolved_outcomes`, the runner supplies only previously resolved participant predictions and observed values without exposing tolerances, errors, baseline predictions, or hidden simulation state.
+- **Context integrity (`ContextIntegrityMonitor`):** Records submitted message counts, character sizes, estimated and backend-reported input tokens, cached token counts, context transformations, and server truncation flags. Prompt caching does not trigger false truncation warnings unless effective tokens drop abnormally. When `strict_integrity=True`, confirmed or suspected truncation halts execution in `failed` state.

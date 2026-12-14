@@ -3,7 +3,7 @@
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ContextPolicy(StrEnum):
@@ -40,6 +40,13 @@ class ExperimentStatus(StrEnum):
     FAILED = "failed"
 
 
+class PredictionFeedbackPolicy(StrEnum):
+    """Policy controlling delivery of past resolved predictions in prompts."""
+
+    DISABLED = "disabled"
+    RESOLVED_OUTCOMES = "resolved_outcomes"
+
+
 class RetryPolicy(BaseModel):
     """Explicit retry limits for invalid or failed participant responses."""
 
@@ -53,6 +60,8 @@ class ContextConfig(BaseModel):
     max_turns: int = Field(default=6, ge=1)
     max_chars: int = Field(default=64_000, ge=512)
     include_operating_manual: bool = True
+    context_window_tokens: int | None = Field(default=None, ge=256)
+    strict_integrity: bool = False
 
 
 class ExperimentBudget(BaseModel):
@@ -82,11 +91,14 @@ class BudgetUsage(BaseModel):
 class EvaluationTarget(BaseModel):
     """Externally defined prediction target evaluated independently of model choice."""
 
-    target_id: str
-    component_id: str
-    property_name: str
+    target_id: str = Field(min_length=1)
+    component_id: str = Field(min_length=1)
+    property_name: str = Field(min_length=1)
+    unit: str = ""
     kind: Literal["numerical", "directional", "categorical"]
     horizon_ticks: int = Field(default=1, ge=1)
+    tolerance: float | None = Field(default=None, ge=0.0)
+    mandatory: bool = True
 
 
 class EvaluationConfig(BaseModel):
@@ -96,16 +108,29 @@ class EvaluationConfig(BaseModel):
     disable_context_writes: bool = False
     targets: tuple[EvaluationTarget, ...] = ()
 
+    @model_validator(mode="after")
+    def _validate_unique_target_ids(self) -> "EvaluationConfig":
+        """Reject duplicate target identifiers in evaluation configuration."""
+        seen: set[str] = set()
+        for target in self.targets:
+            if target.target_id in seen:
+                raise ValueError(
+                    f"Duplicate evaluation target_id {target.target_id!r}."
+                )
+            seen.add(target.target_id)
+        return self
+
 
 class ExperimentProtocolConfig(BaseModel):
     """Complete configurable protocol for running cognitive experiments."""
 
     protocol_id: str = "odyssey_cognitive_v1"
-    protocol_version: str = "1.0.0"
+    protocol_version: str = "2.0.0"
     enable_hypothesis: bool = True
     enable_prediction: bool = True
     enable_action: bool = True
     enable_post_outcome_revision: bool = False
+    prediction_feedback: PredictionFeedbackPolicy = PredictionFeedbackPolicy.DISABLED
     output_mode: Literal["auto", "native_json_schema", "prompt_json"] = "auto"
     tick_delay_s: float = Field(default=0.0, ge=0.0)
     pause_policy: PausePolicy = PausePolicy.FINISH_CURRENT_INFERENCE

@@ -64,6 +64,7 @@ export interface ScenarioDescriptor {
 
 export interface ReferenceExperimentDescriptor {
   experiment_id: string;
+  experiment_version?: string;
   title: string;
   description: string;
   seed: number;
@@ -94,6 +95,11 @@ export interface ExperimentManifest {
   response_schema_name?: string | null;
   response_schema_hash?: string | null;
   response_schema?: Record<string, unknown> | null;
+  reference_experiment_version?: string | null;
+  prediction_feedback_policy?: string;
+  enable_action?: boolean;
+  strict_context_integrity?: boolean;
+  context_window_tokens?: number | null;
   context_policy: Record<string, unknown>;
   participant_instructions: string;
   operating_manual_version: string | null;
@@ -165,11 +171,22 @@ export interface PredictionSpec {
   component_id: string;
   property_name: string;
   kind: "numerical" | "directional" | "categorical";
-  expected_value: PropertyValue;
+  expected_value: PropertyValue | null;
   horizon_ticks: number;
   confidence: number | null;
   target_id: string | null;
+  abstain?: boolean;
 }
+
+export type PredictionRecordStatus =
+  | "pending"
+  | "evaluated"
+  | "unresolved"
+  | "invalidated"
+  | "missing"
+  | "abstained"
+  | "invalid"
+  | "duplicate";
 
 export interface PredictionRecord {
   prediction_id: string;
@@ -178,11 +195,46 @@ export interface PredictionRecord {
   observation_id: string;
   action_summary: string | null;
   spec: PredictionSpec;
-  status: "pending" | "evaluated" | "unresolved" | "invalidated";
+  unit?: string;
+  tolerance?: number | null;
+  mandatory?: boolean;
+  validation_error?: string | null;
+  status: PredictionRecordStatus;
   baseline_value: PropertyValue | null;
   actual_value: PropertyValue | null;
   error: number | null;
+  signed_error?: number | null;
+  within_tolerance?: boolean | null;
+  exact_match?: boolean | null;
+  directional_correct?: boolean | null;
   correct: boolean | null;
+  evaluated_tick: number | null;
+}
+
+export interface BaselinePredictionRecord {
+  baseline_prediction_id: string;
+  baseline_name: "persistence" | "linear_extrapolation";
+  created_tick: number;
+  target_tick: number;
+  observation_id: string;
+  target_id: string | null;
+  component_id: string;
+  property_name: string;
+  unit: string;
+  kind: "numerical" | "directional" | "categorical";
+  horizon_ticks: number;
+  tolerance: number | null;
+  expected_value: PropertyValue | null;
+  baseline_value: PropertyValue | null;
+  actual_value: PropertyValue | null;
+  error: number | null;
+  signed_error: number | null;
+  within_tolerance: boolean | null;
+  exact_match: boolean | null;
+  directional_correct: boolean | null;
+  correct: boolean | null;
+  status: "pending" | "evaluated" | "unavailable" | "unresolved" | "invalidated";
+  unavailable_reason: string | null;
   evaluated_tick: number | null;
 }
 
@@ -193,18 +245,123 @@ export interface CalibrationBin {
   accuracy: number;
 }
 
+export interface SliceMetricSummary {
+  expected_count: number;
+  total_records: number;
+  evaluated_count: number;
+  pending_count: number;
+  missing_count: number;
+  abstained_count: number;
+  invalid_count: number;
+  duplicate_count: number;
+  unresolved_count: number;
+  invalidated_count: number;
+  coverage: number | null;
+  abstention_rate: number | null;
+  missing_rate: number | null;
+  mae: number | null;
+  rmse: number | null;
+  mean_signed_error: number | null;
+  within_tolerance_rate: number | null;
+  exact_match_rate: number | null;
+  directional_accuracy: number | null;
+  accuracy: number | null;
+  calibration_bins: CalibrationBin[] | null;
+}
+
+export interface BaselineMetricSummary {
+  total_records: number;
+  available_count: number;
+  unavailable_count: number;
+  evaluated_count: number;
+  mae: number | null;
+  rmse: number | null;
+  mean_signed_error: number | null;
+  within_tolerance_rate: number | null;
+  exact_match_rate: number | null;
+  directional_accuracy: number | null;
+  accuracy: number | null;
+  matched_pair_count: number;
+  relative_mae_improvement: number | null;
+  accuracy_delta: number | null;
+}
+
+export interface TargetMetricGroup {
+  target_id: string | null;
+  component_id: string;
+  property_name: string;
+  unit: string;
+  kind: "numerical" | "directional" | "categorical";
+  horizon_ticks: number;
+  model: SliceMetricSummary;
+  baselines: {
+    persistence: BaselineMetricSummary;
+    linear_extrapolation: BaselineMetricSummary;
+  };
+  before_intervention?: {
+    model: SliceMetricSummary;
+    baselines: {
+      persistence: BaselineMetricSummary;
+      linear_extrapolation: BaselineMetricSummary;
+    };
+  };
+  after_intervention?: {
+    model: SliceMetricSummary;
+    baselines: {
+      persistence: BaselineMetricSummary;
+      linear_extrapolation: BaselineMetricSummary;
+    };
+  };
+}
+
 export interface PredictionsSummary {
   total: number;
   evaluated: number;
   pending: number;
   unresolved: number;
   invalidated: number;
+  missing?: number;
+  abstained?: number;
+  invalid?: number;
+  duplicate?: number;
+  expected_count?: number;
+  coverage?: number | null;
+  abstention_rate?: number | null;
   mean_absolute_error: number | null;
+  mae_suppressed_mixed_units?: boolean;
   directional_accuracy: number | null;
   categorical_accuracy: number | null;
+  within_tolerance_rate?: number | null;
+  exact_match_rate?: number | null;
   before_intervention_accuracy: number | null;
   after_intervention_accuracy: number | null;
   calibration_bins: CalibrationBin[] | null;
+  by_target?: TargetMetricGroup[];
+}
+
+export interface ContextIntegrityReport {
+  tick: number;
+  request_id: string;
+  status: "ok" | "suspected_truncation" | "confirmed_truncation";
+  submitted_message_count: number;
+  submitted_context_chars: number;
+  estimated_input_tokens: number;
+  backend_input_tokens: number | null;
+  backend_cached_tokens: number | null;
+  configured_context_capacity_tokens: number | null;
+  reserved_output_tokens: number;
+  transformations: string[];
+  backend_reported_truncation: boolean;
+  warnings: string[];
+}
+
+export interface ContextIntegritySummary {
+  total_checks?: number;
+  confirmed_truncation_count?: number;
+  suspected_truncation_count?: number;
+  status?: "ok" | "suspected_truncation" | "confirmed_truncation";
+  latest?: ContextIntegrityReport | null;
+  warning_history?: Array<{ tick: number; status: string; warnings: string[] }>;
 }
 
 export interface CheckpointSummary {
@@ -226,6 +383,8 @@ export interface ExperimentSummary {
   observation: ParticipantObservation;
   predictions_summary: PredictionsSummary;
   predictions: PredictionRecord[];
+  baseline_predictions?: BaselinePredictionRecord[];
+  context_integrity?: ContextIntegritySummary;
   scheduled_interventions: Array<Record<string, unknown>>;
   checkpoints: CheckpointSummary[];
 }

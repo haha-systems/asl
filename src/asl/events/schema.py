@@ -52,6 +52,7 @@ class ExperimentEventType(StrEnum):
     CHECKPOINT_CREATED = "checkpoint_created"
     BRANCH_CREATED = "branch_created"
     BUDGET_CONSUMED = "budget_consumed"
+    CONTEXT_INTEGRITY_WARNING = "context_integrity_warning"
 
     # Reserved extension event types (not emitted during baseline experiments)
     GRAPH_RETRIEVAL = "graph_retrieval"

@@ -7,7 +7,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from asl.engine import Observation
 from asl.experiments.protocol import EvaluationTarget, ExperimentProtocolConfig
@@ -31,21 +38,31 @@ class PredictionSpec(BaseModel):
     component_id: str = Field(min_length=1)
     property_name: str = Field(min_length=1)
     kind: Literal["numerical", "directional", "categorical"]
-    expected_value: float | int | str | bool
+    expected_value: float | int | str | bool | None = None
     horizon_ticks: int = Field(default=1, ge=1)
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     target_id: str | None = None
+    abstain: bool = False
 
     @field_validator("expected_value")
     @classmethod
     def _validate_expected(
         cls,
-        value: float | int | str | bool,
-    ) -> float | int | str | bool:
+        value: float | int | str | bool | None,
+    ) -> float | int | str | bool | None:
         """Reject non-finite floating-point predictions."""
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError("expected_value must be finite.")
         return value
+
+    @model_validator(mode="after")
+    def _validate_abstention_value(self) -> "PredictionSpec":
+        """Require an expected value unless explicitly abstaining."""
+        if not self.abstain and self.expected_value is None:
+            raise ValueError(
+                "expected_value is required unless prediction abstain is true."
+            )
+        return self
 
 
 class ActionParameter(BaseModel):
@@ -390,6 +407,7 @@ def format_observation_prompt(
     *,
     evaluation_targets: Sequence[EvaluationTarget] = (),
     last_action_outcome: str | None = None,
+    prediction_feedback: Sequence[Mapping[str, object]] = (),
     retry_feedback: str | None = None,
 ) -> str:
     """Serialize only permitted Observation fields into a participant user prompt."""
@@ -415,8 +433,22 @@ def format_observation_prompt(
     ]
     if last_action_outcome:
         parts.append(f"Previous Action Outcome: {last_action_outcome}")
+    if prediction_feedback:
+        parts.append(
+            "Previous Resolved Predictions: "
+            + json.dumps([dict(item) for item in prediction_feedback], sort_keys=True)
+        )
     if evaluation_targets:
-        targets_data = [target.model_dump() for target in evaluation_targets]
+        targets_data = [
+            {
+                "target_id": target.target_id,
+                "component_id": target.component_id,
+                "property_name": target.property_name,
+                "kind": target.kind,
+                "horizon_ticks": target.horizon_ticks,
+            }
+            for target in evaluation_targets
+        ]
         parts.append(
             "Required Prediction Targets: " + json.dumps(targets_data, sort_keys=True)
         )

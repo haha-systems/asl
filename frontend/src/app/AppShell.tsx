@@ -124,6 +124,10 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
           <PredictionsView
             summary={exp.activeSummary?.predictions_summary ?? null}
             predictions={exp.activeSummary?.predictions ?? []}
+            baselinePredictions={exp.activeSummary?.baseline_predictions ?? []}
+            predictionFeedbackPolicy={
+              exp.activeSummary?.manifest.prediction_feedback_policy ?? "disabled"
+            }
             interventionTicks={interventionTicks}
           />
         );
@@ -148,6 +152,7 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
             wsStatus={exp.wsStatus}
             backendTestResult={exp.backendTestResult}
             events={exp.events}
+            contextIntegrity={exp.activeSummary?.context_integrity ?? null}
           />
         );
       case "experiments":

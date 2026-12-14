@@ -30,7 +30,7 @@ def test_server_lifecycle_websocket_reconnect_interventions_and_export(
 
         refs = client.get("/api/reference-experiments")
         assert refs.status_code == 200
-        assert len(refs.json()["experiments"]) == 5
+        assert len(refs.json()["experiments"]) == 7
 
         # Unreachable OpenAI server returns available=False cleanly.
         bad_test = client.post(

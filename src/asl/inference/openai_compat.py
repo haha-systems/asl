@@ -139,13 +139,42 @@ def _extract_usage(payload: dict[str, object]) -> TokenUsage:
         if isinstance(total_tokens, int) and not isinstance(total_tokens, bool)
         else None
     )
+    cached_tok: int | None = None
+    prompt_details = usage_raw.get("prompt_tokens_details")
+    if isinstance(prompt_details, dict):
+        ct = prompt_details.get("cached_tokens")
+        if isinstance(ct, int) and not isinstance(ct, bool):
+            cached_tok = ct
+    if cached_tok is None:
+        for alt_key in ("prompt_cache_hit_tokens", "cached_tokens"):
+            ct = usage_raw.get(alt_key)
+            if isinstance(ct, int) and not isinstance(ct, bool):
+                cached_tok = ct
+                break
     if in_tok is None and out_tok is None and tot_tok is None:
         return TokenUsage(source="unavailable")
     return TokenUsage(
         input_tokens=in_tok,
         output_tokens=out_tok,
         total_tokens=tot_tok,
+        cached_input_tokens=cached_tok,
         source="backend_reported",
+    )
+
+
+def _extract_prompt_truncated(
+    payload: dict[str, object],
+    finish_reason: str | None,
+) -> bool:
+    """Return True when backend metadata explicitly signals prompt truncation."""
+    if payload.get("truncated") is True or payload.get("prompt_truncated") is True:
+        return True
+    timings = payload.get("timings")
+    if isinstance(timings, dict) and timings.get("truncated") is True:
+        return True
+    return finish_reason is not None and finish_reason.strip().lower() in (
+        "context_length_exceeded",
+        "prompt_too_long",
     )
 
 
@@ -384,8 +413,12 @@ class OpenAICompatibleBackend:
         raw_text = content if isinstance(content, str) else ""
         reasoning_raw = message.get("reasoning_content") or message.get("reasoning")
         reasoning_text = reasoning_raw if isinstance(reasoning_raw, str) else None
-        finish_reason = first.get("finish_reason")
+        finish_reason_raw = first.get("finish_reason")
+        finish_reason = (
+            finish_reason_raw if isinstance(finish_reason_raw, str) else None
+        )
         usage = _extract_usage(body)
+        prompt_truncated = _extract_prompt_truncated(body, finish_reason)
 
         tokens_per_s: float | None = None
         if usage.output_tokens is not None and elapsed_ms > 0.0:
@@ -396,7 +429,7 @@ class OpenAICompatibleBackend:
             model_id=request.model_id or self._config.model_id,
             raw_text=raw_text,
             reasoning_text=reasoning_text,
-            finish_reason=finish_reason if isinstance(finish_reason, str) else None,
+            finish_reason=finish_reason,
             usage=usage,
             metrics=InferenceMetrics(
                 time_to_first_token_ms=None,
@@ -405,6 +438,7 @@ class OpenAICompatibleBackend:
                 measurement_source="client_measured",
             ),
             cancelled=False,
+            prompt_truncated=prompt_truncated,
         )
 
     async def generate_stream(
@@ -424,6 +458,7 @@ class OpenAICompatibleBackend:
         reasoning_parts: list[str] = []
         finish_reason: str | None = None
         usage = TokenUsage(source="unavailable")
+        prompt_truncated = False
         chunk_index = 0
 
         async with self._build_client(timeout_s) as client:
@@ -504,6 +539,8 @@ class OpenAICompatibleBackend:
                             chunk_usage = _extract_usage(event_obj)
                             if chunk_usage.source != "unavailable":
                                 usage = chunk_usage
+                            if _extract_prompt_truncated(event_obj, finish_reason):
+                                prompt_truncated = True
 
                             choices = event_obj.get("choices")
                             if not isinstance(choices, list) or not choices:
@@ -514,6 +551,8 @@ class OpenAICompatibleBackend:
                             fr = choice.get("finish_reason")
                             if isinstance(fr, str):
                                 finish_reason = fr
+                                if _extract_prompt_truncated(event_obj, finish_reason):
+                                    prompt_truncated = True
                             delta = choice.get("delta")
                             if not isinstance(delta, dict):
                                 continue
@@ -576,6 +615,7 @@ class OpenAICompatibleBackend:
                 measurement_source="client_measured",
             ),
             cancelled=False,
+            prompt_truncated=prompt_truncated,
         )
         yield (
             StreamChunk(

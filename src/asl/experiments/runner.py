@@ -28,7 +28,8 @@ from asl.events import (
     serialize_intervention,
     utc_now_iso,
 )
-from asl.experiments.context import ContextManager, ContextTurn
+from asl.experiments.baselines import BaselinePredictionRecord, BaselinePredictor
+from asl.experiments.context import ContextIntegrityMonitor, ContextManager, ContextTurn
 from asl.experiments.predictions import PredictionRecord, PredictionTracker
 from asl.experiments.protocol import (
     BudgetUsage,
@@ -37,6 +38,7 @@ from asl.experiments.protocol import (
     ExperimentProtocolConfig,
     ExperimentStatus,
     PausePolicy,
+    PredictionFeedbackPolicy,
 )
 from asl.experiments.schemas import (
     build_participant_response_format,
@@ -135,6 +137,7 @@ class ExperimentRunner:
         model_precision: str | None = None,
         model_quantization: str | None = None,
         reference_experiment_id: str | None = None,
+        reference_experiment_version: str | None = None,
         run_id: str | None = None,
         branch_id: str = "main",
         parent_run_id: str | None = None,
@@ -205,7 +208,10 @@ class ExperimentRunner:
             self._manual_records,
         )
         self._context = ContextManager(protocol.context, instructions)
+        self._context_monitor = ContextIntegrityMonitor()
         self._predictions = PredictionTracker()
+        self._baselines = BaselinePredictor()
+        self._pending_feedback: list[dict[str, object]] = []
         self._budget = BudgetUsage()
         self._status = ExperimentStatus.CREATED
         self._seq = 0
@@ -271,6 +277,11 @@ class ExperimentRunner:
                 if self._response_schema is not None
                 else None
             ),
+            reference_experiment_version=reference_experiment_version,
+            prediction_feedback_policy=protocol.prediction_feedback.value,
+            enable_action=protocol.enable_action,
+            strict_context_integrity=protocol.context.strict_integrity,
+            context_window_tokens=protocol.context.context_window_tokens,
             context_policy=protocol.context.model_dump(),
             participant_instructions=instructions,
             operating_manual_version=self._manual_version,
@@ -375,6 +386,10 @@ class ExperimentRunner:
                 first_intervention_tick=self._first_intervention_tick
             ),
             "predictions": [rec.model_dump() for rec in self._predictions.records],
+            "baseline_predictions": [
+                rec.model_dump() for rec in self._predictions.baseline_records
+            ],
+            "context_integrity": self._context_monitor.summary(),
             "scheduled_interventions": [
                 serialize_intervention(item)
                 for item in self._inspector.scheduled_interventions()
@@ -533,10 +548,20 @@ class ExperimentRunner:
                 obs = self._pending_observation
                 obs_event = None
 
+            self._baselines.record_observation(obs)
+            feedback_to_deliver: tuple[dict[str, object], ...] = (
+                tuple(self._pending_feedback)
+                if self._protocol.prediction_feedback
+                is PredictionFeedbackPolicy.RESOLVED_OUTCOMES
+                else ()
+            )
+            self._pending_feedback.clear()
+
             user_prompt = format_observation_prompt(
                 obs,
                 evaluation_targets=self._protocol.evaluation.targets,
                 last_action_outcome=self._last_action_outcome,
+                prediction_feedback=feedback_to_deliver,
             )
 
             retry_feedback: str | None = None
@@ -559,6 +584,7 @@ class ExperimentRunner:
                         obs,
                         evaluation_targets=self._protocol.evaluation.targets,
                         last_action_outcome=self._last_action_outcome,
+                        prediction_feedback=feedback_to_deliver,
                         retry_feedback=retry_feedback,
                     )
 
@@ -572,11 +598,25 @@ class ExperimentRunner:
 
                 final_messages = ctx_build.messages
                 request_id = f"inf-{obs.tick}-{attempt}-{uuid4().hex[:8]}"
+                configured_ctx_capacity = self._protocol.context.context_window_tokens
+                if configured_ctx_capacity is None:
+                    backend_cfg = getattr(self._backend, "config", None)
+                    configured_ctx_capacity = getattr(
+                        backend_cfg, "context_limit_tokens", None
+                    )
+                pre_integrity = self._context_monitor.check_pre_request(
+                    tick=obs.tick,
+                    request_id=request_id,
+                    ctx_build=ctx_build,
+                    configured_context_capacity_tokens=configured_ctx_capacity,
+                    reserved_output_tokens=self._sampling.max_tokens,
+                )
                 request = InferenceRequest(
                     request_id=request_id,
                     model_id=self._model_id,
                     messages=final_messages,
                     sampling=self._sampling,
+                    context_limit_tokens=configured_ctx_capacity,
                     response_schema=self._response_schema,
                 )
                 req_event = await self._emit(
@@ -607,14 +647,51 @@ class ExperimentRunner:
                             if self._response_schema is not None
                             else None
                         ),
+                        "submitted_message_count": ctx_build.message_count,
                         "dropped_turns": ctx_build.dropped_turns,
                         "context_chars": ctx_build.total_chars,
+                        "estimated_input_tokens": ctx_build.estimated_input_tokens,
+                        "configured_context_capacity_tokens": configured_ctx_capacity,
+                        "reserved_output_tokens": self._sampling.max_tokens,
+                        "context_transformations": list(ctx_build.transformations),
+                        "prediction_feedback_policy": (
+                            self._protocol.prediction_feedback.value
+                        ),
+                        "prediction_feedback_count": len(feedback_to_deliver),
                         "messages": [
                             {"role": msg.role, "content": msg.content}
                             for msg in final_messages
                         ],
                     },
                 )
+                if (
+                    self._protocol.context.strict_integrity
+                    and pre_integrity.status != "ok"
+                ):
+                    await self._emit(
+                        event_type=ExperimentEventType.CONTEXT_INTEGRITY_WARNING,
+                        source=EventSource.RUNNER,
+                        visibility=EventVisibility.RESEARCHER,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        causation_id=req_event.event_id,
+                        payload=pre_integrity.model_dump(),
+                    )
+                    self._predictions.finalize_unresolved()
+                    self._update_status(ExperimentStatus.FAILED)
+                    await self._emit(
+                        event_type=ExperimentEventType.EXPERIMENT_FAILED,
+                        source=EventSource.RUNNER,
+                        visibility=EventVisibility.SYSTEM,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        payload={
+                            "error": "; ".join(pre_integrity.warnings)
+                            or "Context integrity check failed before inference.",
+                            "failure_kind": "context_integrity_violation",
+                        },
+                    )
+                    return self._status
 
                 self._cancel_event = asyncio.Event()
                 try:
@@ -713,6 +790,21 @@ class ExperimentRunner:
                     self._budget.output_tokens += final_result.usage.output_tokens
                 self._budget.last_context_chars = ctx_build.total_chars
                 self._budget.execution_seconds = self._elapsed_execution_seconds()
+                reported_truncation = final_result.prompt_truncated or (
+                    (final_result.finish_reason or "").strip().lower()
+                    in ("context_length_exceeded", "prompt_too_long")
+                )
+                post_integrity = self._context_monitor.check_post_response(
+                    tick=obs.tick,
+                    request_id=request_id,
+                    policy=self._protocol.context.policy,
+                    ctx_build=ctx_build,
+                    configured_context_capacity_tokens=configured_ctx_capacity,
+                    reserved_output_tokens=self._sampling.max_tokens,
+                    backend_input_tokens=final_result.usage.input_tokens,
+                    backend_cached_tokens=final_result.usage.cached_input_tokens,
+                    backend_reported_truncation=reported_truncation,
+                )
 
                 inf_event = await self._emit(
                     event_type=ExperimentEventType.INFERENCE_COMPLETED,
@@ -734,10 +826,15 @@ class ExperimentRunner:
                         "raw_text": final_result.raw_text,
                         "reasoning_text": final_result.reasoning_text,
                         "finish_reason": final_result.finish_reason,
+                        "prompt_truncated": reported_truncation,
+                        "context_integrity": post_integrity.model_dump(),
                         "usage": {
                             "input_tokens": final_result.usage.input_tokens,
                             "output_tokens": final_result.usage.output_tokens,
                             "total_tokens": final_result.usage.total_tokens,
+                            "cached_input_tokens": (
+                                final_result.usage.cached_input_tokens
+                            ),
                             "source": final_result.usage.source,
                         },
                         "metrics": {
@@ -752,6 +849,35 @@ class ExperimentRunner:
                         },
                     },
                 )
+                if post_integrity.status != "ok" or post_integrity.warnings:
+                    await self._emit(
+                        event_type=ExperimentEventType.CONTEXT_INTEGRITY_WARNING,
+                        source=EventSource.RUNNER,
+                        visibility=EventVisibility.RESEARCHER,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        causation_id=inf_event.event_id,
+                        payload=post_integrity.model_dump(),
+                    )
+                if (
+                    self._protocol.context.strict_integrity
+                    and post_integrity.status != "ok"
+                ):
+                    self._predictions.finalize_unresolved()
+                    self._update_status(ExperimentStatus.FAILED)
+                    await self._emit(
+                        event_type=ExperimentEventType.EXPERIMENT_FAILED,
+                        source=EventSource.RUNNER,
+                        visibility=EventVisibility.SYSTEM,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        payload={
+                            "error": "; ".join(post_integrity.warnings)
+                            or "Context integrity violation detected.",
+                            "failure_kind": "context_integrity_violation",
+                        },
+                    )
+                    return self._status
                 await self._emit(
                     event_type=ExperimentEventType.BUDGET_CONSUMED,
                     source=EventSource.RUNNER,
@@ -830,22 +956,29 @@ class ExperimentRunner:
                     else ("abstain" if parsed_response.abstain else "none")
                 )
 
-                if self._protocol.enable_prediction:
-                    for pred_spec in parsed_response.predictions:
-                        rec = self._predictions.record_prediction(
-                            observation=obs,
-                            spec=pred_spec,
-                            action_summary=action_summary,
-                        )
-                        await self._emit(
-                            event_type=ExperimentEventType.PARTICIPANT_PREDICTION,
-                            source=EventSource.PARTICIPANT,
-                            visibility=EventVisibility.PARTICIPANT,
-                            tick=obs.tick,
-                            correlation_id=cycle_corr,
-                            component_id=pred_spec.component_id,
-                            payload={"prediction": rec.model_dump()},
-                        )
+                submitted_specs = (
+                    parsed_response.predictions
+                    if self._protocol.enable_prediction
+                    else ()
+                )
+                new_preds, _new_baselines = self._predictions.record_turn_predictions(
+                    observation=obs,
+                    submitted_specs=submitted_specs,
+                    targets=self._protocol.evaluation.targets,
+                    action_summary=action_summary,
+                    max_ticks=self._protocol.budget.max_ticks,
+                    baseline_predictor=self._baselines,
+                )
+                for rec in new_preds:
+                    await self._emit(
+                        event_type=ExperimentEventType.PARTICIPANT_PREDICTION,
+                        source=EventSource.PARTICIPANT,
+                        visibility=EventVisibility.PARTICIPANT,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        component_id=rec.spec.component_id,
+                        payload={"prediction": rec.model_dump()},
+                    )
 
                 await self._emit(
                     event_type=ExperimentEventType.PARTICIPANT_DECISION,
@@ -948,6 +1081,31 @@ class ExperimentRunner:
                                 "reason": action_res.reason,
                             },
                         )
+                elif (
+                    not self._protocol.enable_action
+                    and parsed_response.requested_action is not None
+                ):
+                    req_act = parsed_response.requested_action
+                    req_params = req_act.parameters_dict()
+                    reason = "Actions are disabled by prediction-only protocol."
+                    action_outcome_str = (
+                        f"Action {req_act.component_id}.{req_act.action_name} "
+                        f"rejected: {reason}"
+                    )
+                    await self._emit(
+                        event_type=ExperimentEventType.ACTION_REJECTED,
+                        source=EventSource.RUNNER,
+                        visibility=EventVisibility.PARTICIPANT,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        component_id=req_act.component_id,
+                        payload={
+                            "component_id": req_act.component_id,
+                            "action_name": req_act.action_name,
+                            "parameters": dict(req_params),
+                            "reason": reason,
+                        },
+                    )
                 else:
                     action_outcome_str = "No action requested."
 
@@ -963,6 +1121,24 @@ class ExperimentRunner:
                         disable_writes=disable_writes,
                     )
             else:
+                new_preds, _new_baselines = self._predictions.record_turn_predictions(
+                    observation=obs,
+                    submitted_specs=None,
+                    targets=self._protocol.evaluation.targets,
+                    action_summary="none",
+                    max_ticks=self._protocol.budget.max_ticks,
+                    baseline_predictor=self._baselines,
+                )
+                for rec in new_preds:
+                    await self._emit(
+                        event_type=ExperimentEventType.PARTICIPANT_PREDICTION,
+                        source=EventSource.RUNNER,
+                        visibility=EventVisibility.PARTICIPANT,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        component_id=rec.spec.component_id,
+                        payload={"prediction": rec.model_dump()},
+                    )
                 action_outcome_str = "Participant response invalid; no action taken."
 
             self._last_action_outcome = action_outcome_str
@@ -999,7 +1175,11 @@ class ExperimentRunner:
             )
             await self._emit_equipment_transitions(next_obs.tick, cycle_corr)
 
-            for evaluated in self._predictions.evaluate_due(next_obs):
+            evaluated_items = self._predictions.evaluate_due(next_obs)
+            self._predictions.evaluate_due_baselines(next_obs)
+            self._baselines.record_observation(next_obs)
+
+            for evaluated in evaluated_items:
                 await self._emit(
                     event_type=ExperimentEventType.PREDICTION_EVALUATED,
                     source=EventSource.EVALUATOR,
@@ -1008,6 +1188,23 @@ class ExperimentRunner:
                     correlation_id=cycle_corr,
                     component_id=evaluated.spec.component_id,
                     payload={"prediction": evaluated.model_dump()},
+                )
+            if (
+                self._protocol.prediction_feedback
+                is PredictionFeedbackPolicy.RESOLVED_OUTCOMES
+                and evaluated_items
+            ):
+                self._pending_feedback.extend(
+                    {
+                        "target_id": item.spec.target_id,
+                        "component_id": item.spec.component_id,
+                        "property_name": item.spec.property_name,
+                        "created_tick": item.created_tick,
+                        "evaluated_tick": item.evaluated_tick,
+                        "predicted_value": item.spec.expected_value,
+                        "observed_value": item.actual_value,
+                    }
+                    for item in evaluated_items
                 )
 
             await self._emit(
@@ -1245,7 +1442,10 @@ class ExperimentRunner:
         self._seq = 0
         self._store.create_experiment(self._manifest)
         self._context.clear()
+        self._context_monitor.clear()
         self._predictions = PredictionTracker()
+        self._baselines.clear()
+        self._pending_feedback.clear()
         self._budget = BudgetUsage()
         self._accumulated_seconds = 0.0
         self._pending_observation = None
@@ -1344,7 +1544,13 @@ class ExperimentRunner:
             "budget": self._budget.model_dump(),
             "accumulated_seconds": self._accumulated_seconds,
             "context_turns": [turn.model_dump() for turn in self._context.turns],
+            "context_monitor_state": self._context_monitor.export_state(),
             "predictions": [rec.model_dump() for rec in self._predictions.records],
+            "baseline_predictions": [
+                rec.model_dump() for rec in self._predictions.baseline_records
+            ],
+            "baseline_history": self._baselines.export_history(),
+            "pending_feedback": list(self._pending_feedback),
             "last_action_outcome": self._last_action_outcome,
             "prev_operating_states": self._prev_operating_states,
             "pending_observation_id": (
@@ -1405,6 +1611,7 @@ class ExperimentRunner:
             model_precision=self._manifest.model_precision,
             model_quantization=self._manifest.model_quantization,
             reference_experiment_id=self._manifest.reference_experiment_id,
+            reference_experiment_version=self._manifest.reference_experiment_version,
             run_id=branch_run_id,
             branch_id=new_branch_id,
             parent_run_id=self._run_id,
@@ -1422,11 +1629,24 @@ class ExperimentRunner:
                 for item in runner_state.get("context_turns", [])
             ],
         )
+        branched._context_monitor = ContextIntegrityMonitor.from_state(
+            runner_state.get("context_monitor_state")
+        )
+        branched._baselines = BaselinePredictor.from_history(
+            runner_state.get("baseline_history", {})
+        )
+        branched._pending_feedback = [
+            dict(item) for item in runner_state.get("pending_feedback", ())
+        ]
         branched._predictions = PredictionTracker(
             [
                 PredictionRecord.model_validate(item)
                 for item in runner_state.get("predictions", [])
-            ]
+            ],
+            baseline_records=[
+                BaselinePredictionRecord.model_validate(item)
+                for item in runner_state.get("baseline_predictions", [])
+            ],
         )
         branched._budget = BudgetUsage.model_validate(runner_state.get("budget", {}))
         branched._accumulated_seconds = float(

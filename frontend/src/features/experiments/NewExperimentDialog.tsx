@@ -74,6 +74,12 @@ export function NewExperimentDialog({
   const [maxTicks, setMaxTicks] = useState("12");
   const [maxActions, setMaxActions] = useState("12");
   const [maxRequests, setMaxRequests] = useState("24");
+  const [predictionFeedback, setPredictionFeedback] = useState<
+    "disabled" | "resolved_outcomes"
+  >("disabled");
+  const [contextWindowTokens, setContextWindowTokens] = useState("");
+  const [strictIntegrity, setStrictIntegrity] = useState(false);
+  const [predictionOnly, setPredictionOnly] = useState(false);
   const [evalPhase, setEvalPhase] = useState(false);
 
   const [testing, setTesting] = useState(false);
@@ -89,6 +95,7 @@ export function NewExperimentDialog({
   useEffect(() => {
     if (referenceId && referenceId !== "custom") {
       setScriptedId(referenceId);
+      setPredictionOnly(referenceId.includes("prediction_only"));
       const match = referenceExperiments.find((r) => r.experiment_id === referenceId);
       if (match) {
         setSeed(String(match.seed));
@@ -139,15 +146,21 @@ export function NewExperimentDialog({
         },
         protocol: {
           output_mode: outputMode,
+          enable_action: !predictionOnly,
+          prediction_feedback: predictionFeedback,
           tick_delay_s: Number(stepDelayS) || 0,
           context: {
             policy: contextPolicy,
             max_turns: Math.max(1, Number(maxTurns) || 6),
             include_operating_manual: includeManual,
+            context_window_tokens: contextWindowTokens.trim()
+              ? Math.max(256, Number(contextWindowTokens) || 256)
+              : null,
+            strict_integrity: strictIntegrity,
           },
           budget: {
             max_ticks: Math.max(1, Number(maxTicks) || 12),
-            max_actions: Math.max(0, Number(maxActions) || 12),
+            max_actions: predictionOnly ? 0 : Math.max(0, Number(maxActions) || 12),
             max_inference_requests: Math.max(1, Number(maxRequests) || 24),
           },
           evaluation: {
@@ -270,6 +283,14 @@ export function NewExperimentDialog({
                     { value: "exp_c_thermal", label: "exp_c_thermal" },
                     { value: "exp_d_atmospheric", label: "exp_d_atmospheric" },
                     { value: "exp_e_conflicting_evidence", label: "exp_e_conflicting_evidence" },
+                    {
+                      value: "exp_e_conflicting_evidence_v2",
+                      label: "exp_e_conflicting_evidence_v2",
+                    },
+                    {
+                      value: "exp_e_conflicting_evidence_v2_prediction_only",
+                      label: "exp_e_conflicting_evidence_v2_prediction_only",
+                    },
                   ]}
                 />
               </div>
@@ -424,6 +445,32 @@ export function NewExperimentDialog({
               <Label htmlFor="new-delay">Step Delay (s)</Label>
               <Input id="new-delay" mono value={stepDelayS} onChange={(e) => setStepDelayS(e.target.value)} />
             </div>
+            <div>
+              <Label htmlFor="new-feedback-policy">Prediction Feedback</Label>
+              <Select
+                id="new-feedback-policy"
+                value={predictionFeedback}
+                onChange={(e) =>
+                  setPredictionFeedback(
+                    e.target.value as "disabled" | "resolved_outcomes",
+                  )
+                }
+                options={[
+                  { value: "disabled", label: "Disabled (no outcome leak)" },
+                  { value: "resolved_outcomes", label: "Resolved outcomes only" },
+                ]}
+              />
+            </div>
+            <div>
+              <Label htmlFor="new-ctx-window">Context Window (tokens)</Label>
+              <Input
+                id="new-ctx-window"
+                mono
+                placeholder="Optional e.g. 8192"
+                value={contextWindowTokens}
+                onChange={(e) => setContextWindowTokens(e.target.value)}
+              />
+            </div>
           </Grid>
 
           <Row gap="4" wrap>
@@ -431,6 +478,16 @@ export function NewExperimentDialog({
               checked={includeManual}
               onChange={setIncludeManual}
               label="Include Odyssey Operating Manual in participant context"
+            />
+            <Checkbox
+              checked={predictionOnly}
+              onChange={setPredictionOnly}
+              label="Prediction-only mode (block participant actions)"
+            />
+            <Checkbox
+              checked={strictIntegrity}
+              onChange={setStrictIntegrity}
+              label="Strict context integrity (halt on truncation)"
             />
             <Checkbox
               checked={evalPhase}

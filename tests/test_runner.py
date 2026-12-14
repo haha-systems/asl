@@ -381,7 +381,7 @@ async def test_all_five_reference_experiments_and_playback(tmp_path: Path) -> No
     manual = get_odyssey_manual()
 
     specs = list_reference_experiments()
-    assert len(specs) == 5
+    assert len(specs) == 7
     for spec in specs:
         loaded = get_reference_experiment(spec.experiment_id)
         assert loaded.experiment_id == spec.experiment_id

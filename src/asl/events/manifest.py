@@ -108,6 +108,11 @@ class ExperimentManifest(BaseModel):
     response_schema_name: str | None = None
     response_schema_hash: str | None = None
     response_schema: dict[str, Any] | None = None
+    reference_experiment_version: str | None = None
+    prediction_feedback_policy: str = "disabled"
+    enable_action: bool = True
+    strict_context_integrity: bool = False
+    context_window_tokens: int | None = None
     context_policy: dict[str, Any] = Field(default_factory=dict)
     participant_instructions: str = ""
     operating_manual_version: str | None = None

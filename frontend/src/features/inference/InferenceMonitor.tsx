@@ -11,7 +11,13 @@ import { Caption } from "@/components/typography/Caption";
 import { Code } from "@/components/typography/Code";
 import type { WsConnectionState } from "@/services/ws";
 import { useStreamingState } from "@/stores/streamingStore";
-import type { BackendTestResponse, BudgetUsage, ExperimentEvent, ExperimentManifest } from "@/types/api";
+import type {
+  BackendTestResponse,
+  BudgetUsage,
+  ContextIntegritySummary,
+  ExperimentEvent,
+  ExperimentManifest,
+} from "@/types/api";
 
 export interface InferenceMonitorProps {
   manifest: ExperimentManifest | null;
@@ -19,20 +25,25 @@ export interface InferenceMonitorProps {
   wsStatus: WsConnectionState;
   backendTestResult: BackendTestResponse | null;
   events: readonly ExperimentEvent[];
+  contextIntegrity?: ContextIntegritySummary | null;
 }
 
-/** Displays inference backend telemetry, separating backend-reported vs client-measured metrics. */
+/** Displays inference backend telemetry, context integrity checks, and failure logs. */
 export function InferenceMonitor({
   manifest,
   budgetUsage,
   wsStatus,
   backendTestResult,
   events,
+  contextIntegrity,
 }: InferenceMonitorProps) {
   const streaming = useStreamingState();
 
   const failures = events.filter(
-    (e) => e.event_type === "inference_failed" || e.event_type === "participant_parse_failed",
+    (e) =>
+      e.event_type === "inference_failed" ||
+      e.event_type === "participant_parse_failed" ||
+      e.event_type === "context_integrity_warning",
   );
   const completed = events.filter((e) => e.event_type === "inference_completed");
   const lastCompleted = completed[completed.length - 1];
@@ -173,19 +184,87 @@ export function InferenceMonitor({
           </Stack>
         </Panel>
 
-        <Panel title="Live Stream Buffer">
-          {streaming.activeRequestId ? (
-            <Stack gap="1">
-              <Caption mono>
-                Receiving chunks for request {streaming.activeRequestId} (tick {streaming.tick ?? "—"})
-              </Caption>
-              <Code block>{streaming.streamedText || "Waiting for first token..."}</Code>
+        <Panel title="Context Integrity & Token Accounting">
+          {contextIntegrity?.latest ? (
+            <Stack gap="2">
+              <div className="flex items-center justify-between">
+                <StatusIndicator
+                  compact
+                  tone={
+                    contextIntegrity.latest.status === "confirmed_truncation"
+                      ? "fault"
+                      : contextIntegrity.latest.status === "suspected_truncation"
+                        ? "warning"
+                        : "nominal"
+                  }
+                  label={contextIntegrity.latest.status.replace("_", " ")}
+                />
+                <Caption mono>
+                  confirmed={contextIntegrity.confirmed_truncation_count ?? 0} · suspected=
+                  {contextIntegrity.suspected_truncation_count ?? 0}
+                </Caption>
+              </div>
+              <KeyValueList
+                items={[
+                  {
+                    key: "msgs",
+                    label: "Messages / Chars",
+                    value: `${contextIntegrity.latest.submitted_message_count} msgs / ${contextIntegrity.latest.submitted_context_chars} chars`,
+                    mono: true,
+                  },
+                  {
+                    key: "tok",
+                    label: "Est / Backend / Cached Tokens",
+                    value: `${contextIntegrity.latest.estimated_input_tokens} / ${contextIntegrity.latest.backend_input_tokens ?? "—"} / ${contextIntegrity.latest.backend_cached_tokens ?? 0}`,
+                    mono: true,
+                  },
+                  {
+                    key: "cap",
+                    label: "Capacity / Reserved Out",
+                    value: `${contextIntegrity.latest.configured_context_capacity_tokens ?? "unbounded"} / ${contextIntegrity.latest.reserved_output_tokens}`,
+                    mono: true,
+                  },
+                  {
+                    key: "xforms",
+                    label: "Context Transformations",
+                    value:
+                      contextIntegrity.latest.transformations.length > 0
+                        ? contextIntegrity.latest.transformations.join(", ")
+                        : "none",
+                    mono: true,
+                  },
+                  {
+                    key: "fb",
+                    label: "Prediction Feedback Policy",
+                    value: manifest?.prediction_feedback_policy ?? "disabled",
+                    mono: true,
+                  },
+                ]}
+              />
+              {contextIntegrity.latest.warnings.length > 0 && (
+                <ErrorState
+                  title="Context Integrity Notice"
+                  message={contextIntegrity.latest.warnings.join(" ")}
+                />
+              )}
             </Stack>
           ) : (
-            <Code block>{streaming.streamedText || "No active inference stream."}</Code>
+            <Stack gap="1">
+              <Caption mono>
+                Prediction feedback: {manifest?.prediction_feedback_policy ?? "disabled"} · strict_integrity:{" "}
+                {String(Boolean(manifest?.strict_context_integrity))}
+              </Caption>
+              <Code block>{streaming.streamedText || "No completed context integrity checks yet."}</Code>
+            </Stack>
           )}
         </Panel>
       </Grid>
+
+      {streaming.streamedText && (
+        <Panel title="Live Stream Buffer">
+          <Code block>{streaming.streamedText}</Code>
+        </Panel>
+      )}
 
       <Panel title={`Request & Parse Failures (${failures.length})`} padding="none">
         <DataTable

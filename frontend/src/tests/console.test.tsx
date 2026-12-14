@@ -8,6 +8,7 @@ import { PredictionsView } from "@/features/predictions/PredictionsView";
 import { ExperimentControls } from "@/features/experiments/ExperimentControls";
 import { ExperimentsView } from "@/features/experiments/ExperimentsView";
 import { NewExperimentDialog } from "@/features/experiments/NewExperimentDialog";
+import { InferenceMonitor } from "@/features/inference/InferenceMonitor";
 import { SpacecraftView } from "@/features/spacecraft/SpacecraftView";
 import type { SpacecraftStateSnapshot } from "@/types/api";
 
@@ -322,9 +323,146 @@ describe("ASL Research Console", () => {
           }),
           protocol: expect.objectContaining({
             output_mode: "auto",
+            prediction_feedback: "disabled",
+            enable_action: true,
           }),
         }),
       ),
     );
+  });
+
+  it("displays per-quantity baseline comparisons, coverage, and context integrity warnings", () => {
+    render(
+      <div>
+        <PredictionsView
+          predictionFeedbackPolicy="resolved_outcomes"
+          summary={{
+            total: 2,
+            evaluated: 1,
+            pending: 0,
+            unresolved: 0,
+            invalidated: 0,
+            missing: 1,
+            abstained: 0,
+            invalid: 0,
+            duplicate: 0,
+            expected_count: 2,
+            coverage: 0.5,
+            abstention_rate: 0.0,
+            mean_absolute_error: null,
+            mae_suppressed_mixed_units: true,
+            directional_accuracy: 1.0,
+            categorical_accuracy: null,
+            within_tolerance_rate: 1.0,
+            exact_match_rate: 0.0,
+            before_intervention_accuracy: null,
+            after_intervention_accuracy: null,
+            calibration_bins: null,
+            by_target: [
+              {
+                target_id: "t_hab_temp",
+                component_id: "habitat",
+                property_name: "temperature_k",
+                unit: "K",
+                kind: "numerical",
+                horizon_ticks: 1,
+                model: {
+                  expected_count: 2,
+                  total_records: 2,
+                  evaluated_count: 1,
+                  pending_count: 0,
+                  missing_count: 1,
+                  abstained_count: 0,
+                  invalid_count: 0,
+                  duplicate_count: 0,
+                  unresolved_count: 0,
+                  invalidated_count: 0,
+                  coverage: 0.5,
+                  abstention_rate: 0,
+                  missing_rate: 0.5,
+                  mae: 0.1,
+                  rmse: 0.1,
+                  mean_signed_error: -0.1,
+                  within_tolerance_rate: 1.0,
+                  exact_match_rate: 0,
+                  directional_accuracy: 1.0,
+                  accuracy: 1.0,
+                  calibration_bins: null,
+                },
+                baselines: {
+                  persistence: {
+                    total_records: 2,
+                    available_count: 2,
+                    unavailable_count: 0,
+                    evaluated_count: 2,
+                    mae: 0.4,
+                    rmse: 0.4,
+                    mean_signed_error: -0.4,
+                    within_tolerance_rate: 0,
+                    exact_match_rate: 0,
+                    directional_accuracy: 0,
+                    accuracy: 0,
+                    matched_pair_count: 1,
+                    relative_mae_improvement: 0.75,
+                    accuracy_delta: 1.0,
+                  },
+                  linear_extrapolation: {
+                    total_records: 2,
+                    available_count: 0,
+                    unavailable_count: 2,
+                    evaluated_count: 0,
+                    mae: null,
+                    rmse: null,
+                    mean_signed_error: null,
+                    within_tolerance_rate: null,
+                    exact_match_rate: null,
+                    directional_accuracy: null,
+                    accuracy: null,
+                    matched_pair_count: 0,
+                    relative_mae_improvement: null,
+                    accuracy_delta: null,
+                  },
+                },
+              },
+            ],
+          }}
+          predictions={[]}
+          baselinePredictions={[]}
+        />
+        <InferenceMonitor
+          manifest={null}
+          budgetUsage={null}
+          wsStatus="open"
+          backendTestResult={null}
+          events={[]}
+          contextIntegrity={{
+            total_checks: 1,
+            confirmed_truncation_count: 1,
+            suspected_truncation_count: 0,
+            status: "confirmed_truncation",
+            latest: {
+              tick: 3,
+              request_id: "inf-3",
+              status: "confirmed_truncation",
+              submitted_message_count: 6,
+              submitted_context_chars: 18000,
+              estimated_input_tokens: 4500,
+              backend_input_tokens: 2048,
+              backend_cached_tokens: null,
+              configured_context_capacity_tokens: 2048,
+              reserved_output_tokens: 1024,
+              transformations: [],
+              backend_reported_truncation: true,
+              warnings: ["Backend reported explicit prompt truncation or context overflow."],
+            },
+          }}
+        />
+      </div>,
+    );
+
+    expect(screen.getByText("Suppressed (mixed physical units)")).toBeInTheDocument();
+    expect(screen.getByText("feedback: resolved_outcomes")).toBeInTheDocument();
+    expect(screen.getByText("Context Integrity Notice")).toBeInTheDocument();
+    expect(screen.getByText("confirmed truncation")).toBeInTheDocument();
   });
 });

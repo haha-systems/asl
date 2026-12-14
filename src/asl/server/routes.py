@@ -85,6 +85,7 @@ def create_router(
             "experiments": [
                 {
                     "experiment_id": spec.experiment_id,
+                    "experiment_version": spec.experiment_version,
                     "title": spec.title,
                     "description": spec.description,
                     "seed": spec.seed,

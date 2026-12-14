@@ -102,6 +102,7 @@ class TokenUsage:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    cached_input_tokens: int | None = None
     source: UsageSource = "unavailable"
 
 
@@ -161,3 +162,4 @@ class InferenceResult:
     usage: TokenUsage = field(default_factory=TokenUsage)
     metrics: InferenceMetrics = field(default_factory=InferenceMetrics)
     cancelled: bool = False
+    prompt_truncated: bool = False

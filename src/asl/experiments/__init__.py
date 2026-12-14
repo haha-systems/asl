@@ -1,6 +1,22 @@
 """Experimental protocols, runner, context, predictions, and references."""
 
-from asl.experiments.context import ContextBuildResult, ContextManager, ContextTurn
+from asl.experiments.baselines import (
+    BaselineName,
+    BaselinePredictionRecord,
+    BaselinePredictor,
+    BaselineStatus,
+    ObservedPoint,
+    lookup_observable_value,
+)
+from asl.experiments.context import (
+    ContextBuildResult,
+    ContextIntegrityMonitor,
+    ContextIntegrityReport,
+    ContextIntegrityStatus,
+    ContextManager,
+    ContextTurn,
+    estimate_tokens,
+)
 from asl.experiments.predictions import PredictionRecord, PredictionTracker
 from asl.experiments.protocol import (
     BudgetUsage,
@@ -13,6 +29,7 @@ from asl.experiments.protocol import (
     ExperimentProtocolConfig,
     ExperimentStatus,
     PausePolicy,
+    PredictionFeedbackPolicy,
     RetryPolicy,
 )
 from asl.experiments.reference import (
@@ -40,9 +57,16 @@ from asl.experiments.schemas import (
 
 __all__: list[str] = [
     "ActionParameter",
+    "BaselineName",
+    "BaselinePredictionRecord",
+    "BaselinePredictor",
+    "BaselineStatus",
     "BudgetUsage",
     "ContextBuildResult",
     "ContextConfig",
+    "ContextIntegrityMonitor",
+    "ContextIntegrityReport",
+    "ContextIntegrityStatus",
     "ContextManager",
     "ContextPolicy",
     "ContextTurn",
@@ -53,10 +77,12 @@ __all__: list[str] = [
     "ExperimentProtocolConfig",
     "ExperimentRunner",
     "ExperimentStatus",
+    "ObservedPoint",
     "ParseFailureKind",
     "ParticipantParseResult",
     "ParticipantResponse",
     "PausePolicy",
+    "PredictionFeedbackPolicy",
     "PredictionRecord",
     "PredictionSpec",
     "PredictionTracker",
@@ -68,9 +94,11 @@ __all__: list[str] = [
     "build_participant_system_instructions",
     "build_scripted_participant_backend",
     "compute_response_schema_hash",
+    "estimate_tokens",
     "format_observation_prompt",
     "get_reference_experiment",
     "list_reference_experiments",
+    "lookup_observable_value",
     "parse_participant_response",
     "validate_participant_response",
 ]

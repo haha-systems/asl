@@ -31,7 +31,9 @@ class ScriptedReply:
     error: InferenceError | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cached_input_tokens: int | None = None
     finish_reason: str | None = "stop"
+    prompt_truncated: bool = False
 
 
 async def _sleep_or_cancel(
@@ -173,6 +175,7 @@ class ScriptedInferenceBackend:
                 measurement_source="client_measured",
             ),
             cancelled=False,
+            prompt_truncated=reply.prompt_truncated,
         )
 
     async def generate_stream(
@@ -244,6 +247,7 @@ class ScriptedInferenceBackend:
                 measurement_source="client_measured",
             ),
             cancelled=False,
+            prompt_truncated=reply.prompt_truncated,
         )
         yield (
             StreamChunk(
@@ -264,5 +268,6 @@ class ScriptedInferenceBackend:
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
             total_tokens=total,
+            cached_input_tokens=reply.cached_input_tokens,
             source="backend_reported",
         )
