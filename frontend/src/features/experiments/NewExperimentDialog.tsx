@@ -55,6 +55,12 @@ export function NewExperimentDialog({
   const [modelId, setModelId] = useState(initialBackend.model_id);
   const [apiKey, setApiKey] = useState("");
   const [scriptedId, setScriptedId] = useState(initialBackend.scripted_experiment_id);
+  const [nativeStructuredOutput, setNativeStructuredOutput] = useState(
+    initialBackend.native_structured_output ?? false,
+  );
+  const [outputMode, setOutputMode] = useState<"auto" | "native_json_schema" | "prompt_json">(
+    "auto",
+  );
 
   const [temperature, setTemperature] = useState("0.2");
   const [topP, setTopP] = useState("0.95");
@@ -98,6 +104,7 @@ export function NewExperimentDialog({
     timeout_s: 60,
     scripted_experiment_id: scriptedId,
     scripted_chunk_delay_s: 0.01,
+    native_structured_output: nativeStructuredOutput,
   });
 
   const handleTest = async () => {
@@ -131,13 +138,14 @@ export function NewExperimentDialog({
           seed: inferenceSeed.trim() ? Number(inferenceSeed) : null,
         },
         protocol: {
-          step_delay_s: Number(stepDelayS) || 0,
+          output_mode: outputMode,
+          tick_delay_s: Number(stepDelayS) || 0,
           context: {
             policy: contextPolicy,
             max_turns: Math.max(1, Number(maxTurns) || 6),
             include_operating_manual: includeManual,
           },
-          budgets: {
+          budget: {
             max_ticks: Math.max(1, Number(maxTicks) || 12),
             max_actions: Math.max(0, Number(maxActions) || 12),
             max_inference_requests: Math.max(1, Number(maxRequests) || 24),
@@ -234,9 +242,15 @@ export function NewExperimentDialog({
               <Select
                 id="new-backend-type"
                 value={backendType}
-                onChange={(e) =>
-                  setBackendType(e.target.value as "openai_compatible" | "scripted")
-                }
+                onChange={(e) => {
+                  const nextType = e.target.value as "openai_compatible" | "scripted";
+                  setBackendType(nextType);
+                  if (nextType === "openai_compatible") {
+                    setNativeStructuredOutput(true);
+                  } else {
+                    setNativeStructuredOutput(false);
+                  }
+                }}
                 options={[
                   { value: "scripted", label: "Deterministic Scripted Participant (No Server)" },
                   { value: "openai_compatible", label: "OpenAI-Compatible HTTP (Gemma / MLX / Ollama / LM Studio)" },
@@ -311,6 +325,14 @@ export function NewExperimentDialog({
             </Grid>
           )}
 
+          <Row gap="4" wrap>
+            <Checkbox
+              checked={nativeStructuredOutput}
+              onChange={setNativeStructuredOutput}
+              label="Native JSON Schema structured output (LM Studio / OpenAI)"
+            />
+          </Row>
+
           {backendTestResult && (
             <Row gap="2">
               <StatusIndicator
@@ -319,7 +341,8 @@ export function NewExperimentDialog({
                 label={backendTestResult.available ? "CONNECTED" : "UNAVAILABLE"}
               />
               <Caption mono>
-                {backendTestResult.backend_name} ({backendTestResult.models.length} models discovered)
+                {backendTestResult.backend_name} ({backendTestResult.models.length} models ·
+                structured={String(Boolean(backendTestResult.capabilities?.native_structured_output))})
                 {backendTestResult.error ? ` — ${backendTestResult.error}` : ""}
               </Caption>
             </Row>
@@ -381,6 +404,21 @@ export function NewExperimentDialog({
             <div>
               <Label htmlFor="new-actions">Max Actions</Label>
               <Input id="new-actions" mono value={maxActions} onChange={(e) => setMaxActions(e.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="new-output-mode">Output Mode</Label>
+              <Select
+                id="new-output-mode"
+                value={outputMode}
+                onChange={(e) =>
+                  setOutputMode(e.target.value as "auto" | "native_json_schema" | "prompt_json")
+                }
+                options={[
+                  { value: "auto", label: "Auto (native if enabled)" },
+                  { value: "native_json_schema", label: "Require native json_schema" },
+                  { value: "prompt_json", label: "Prompt-based JSON only" },
+                ]}
+              />
             </div>
             <div>
               <Label htmlFor="new-delay">Step Delay (s)</Label>

@@ -17,6 +17,7 @@ from asl.inference.types import (
     InferenceRequest,
     InferenceResponseError,
     InferenceResult,
+    InferenceSchemaError,
     InferenceTimeoutError,
     ModelInfo,
     StreamChunk,
@@ -43,6 +44,7 @@ class OpenAICompatibleConfig:
     api_key: str | None = None
     timeout_s: float = 60.0
     context_limit_tokens: int | None = None
+    native_structured_output: bool = False
 
     def sanitized_dict(self) -> dict[str, object]:
         """Return configuration without exposing any secret API credentials."""
@@ -52,7 +54,36 @@ class OpenAICompatibleConfig:
             "has_api_key": bool(self.api_key),
             "timeout_s": self.timeout_s,
             "context_limit_tokens": self.context_limit_tokens,
+            "native_structured_output": self.native_structured_output,
         }
+
+
+_SCHEMA_REJECTION_KEYWORDS: tuple[str, ...] = (
+    "response_format",
+    "json_schema",
+    "schema",
+    "grammar",
+    "structured",
+    "additionalproperties",
+)
+
+
+def _is_schema_rejection(
+    status_code: int,
+    error_body: str,
+    *,
+    has_response_format: bool,
+    after_stream_retry: bool = False,
+) -> bool:
+    """Return True when HTTP 400/422 indicates response schema rejection."""
+    if not has_response_format or status_code not in (400, 422):
+        return False
+    lowered = error_body.lower()
+    if any(keyword in lowered for keyword in _SCHEMA_REJECTION_KEYWORDS):
+        return True
+    if after_stream_retry and "stream_options" not in lowered:
+        return True
+    return status_code == 422 and "stream_options" not in lowered
 
 
 def _parse_model_entry(entry: object) -> ModelInfo | None:
@@ -153,7 +184,7 @@ class OpenAICompatibleBackend:
             streaming=True,
             model_discovery=True,
             cancellation=True,
-            native_structured_output=False,
+            native_structured_output=self._config.native_structured_output,
             inference_seed=True,
             reasoning_field=True,
         )
@@ -260,6 +291,22 @@ class OpenAICompatibleBackend:
             payload["seed"] = request.sampling.seed
         if request.sampling.stop:
             payload["stop"] = list(request.sampling.stop)
+        if (
+            self._config.native_structured_output
+            and request.response_schema is not None
+        ):
+            schema_spec = request.response_schema
+            json_schema_obj: dict[str, object] = {
+                "name": schema_spec.name,
+                "strict": schema_spec.strict,
+                "schema": schema_spec.schema,
+            }
+            if schema_spec.description:
+                json_schema_obj["description"] = schema_spec.description
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": json_schema_obj,
+            }
         if stream and include_stream_usage:
             payload["stream_options"] = {"include_usage": True}
         return payload
@@ -303,6 +350,16 @@ class OpenAICompatibleBackend:
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         if response.status_code >= 400:
+            has_rf = "response_format" in payload
+            if _is_schema_rejection(
+                response.status_code,
+                response.text,
+                has_response_format=has_rf,
+            ):
+                raise InferenceSchemaError(
+                    "Inference server rejected response schema "
+                    f"(HTTP {response.status_code}): {response.text[:300]}"
+                )
             raise InferenceResponseError(
                 f"Inference server returned HTTP {response.status_code}: "
                 f"{response.text[:300]}"
@@ -379,14 +436,25 @@ class OpenAICompatibleBackend:
                 )
                 try:
                     async with client.stream("POST", url, json=payload) as response:
-                        if response.status_code in (400, 422) and attempt == 0:
-                            include_usage = False
-                            continue
                         if response.status_code >= 400:
                             error_body = (await response.aread()).decode(
                                 "utf-8",
                                 errors="replace",
                             )
+                            has_rf = "response_format" in payload
+                            if _is_schema_rejection(
+                                response.status_code,
+                                error_body,
+                                has_response_format=has_rf,
+                                after_stream_retry=(attempt > 0),
+                            ):
+                                raise InferenceSchemaError(
+                                    "Inference server rejected response schema "
+                                    f"(HTTP {response.status_code}): {error_body[:300]}"
+                                )
+                            if response.status_code in (400, 422) and attempt == 0:
+                                include_usage = False
+                                continue
                             raise InferenceResponseError(
                                 f"Streaming failed with HTTP {response.status_code}: "
                                 f"{error_body[:300]}"

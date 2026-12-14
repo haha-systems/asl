@@ -70,12 +70,14 @@ class ScriptedInferenceBackend:
         model_id: str = "scripted-test-model",
         available: bool = True,
         unavailable_reason: str | None = None,
+        native_structured_output: bool = False,
     ) -> None:
         """Initialize from a sequence of ScriptedReply items or a callback."""
         self._replies = replies
         self._model_id = model_id
         self._available = available
         self._unavailable_reason = unavailable_reason
+        self._native_structured_output = native_structured_output
         self._call_index = 0
         self.recorded_requests: list[InferenceRequest] = []
 
@@ -95,7 +97,7 @@ class ScriptedInferenceBackend:
             streaming=True,
             model_discovery=True,
             cancellation=True,
-            native_structured_output=False,
+            native_structured_output=self._native_structured_output,
             inference_seed=True,
             reasoning_field=True,
         )

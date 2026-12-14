@@ -1,19 +1,32 @@
-"""Participant response schemas, strict JSON parser, and prompt builders."""
+"""Participant response schemas, strict JSON Schema generation, and parser."""
 
+import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from asl.engine import Observation
 from asl.experiments.protocol import EvaluationTarget, ExperimentProtocolConfig
+from asl.inference.types import JsonSchemaResponseFormat
 from asl.scenarios.human.manual import ManualRecord
+
+type ParseFailureKind = Literal[
+    "truncated",
+    "empty",
+    "malformed_json",
+    "schema_validation",
+    "semantic_validation",
+]
 
 
 class PredictionSpec(BaseModel):
     """Model-reported prediction about a future observable quantity."""
+
+    model_config = ConfigDict(extra="forbid")
 
     component_id: str = Field(min_length=1)
     property_name: str = Field(min_length=1)
@@ -35,30 +48,79 @@ class PredictionSpec(BaseModel):
         return value
 
 
+class ActionParameter(BaseModel):
+    """Explicit named parameter entry compatible with strict JSON Schema objects."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    value: bool | int | float | str
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, name: str) -> str:
+        """Reject blank parameter names."""
+        if not name.strip():
+            raise ValueError("Parameter names must be non-empty.")
+        return name
+
+    @field_validator("value")
+    @classmethod
+    def _validate_value(
+        cls,
+        value: bool | int | float | str,
+    ) -> bool | int | float | str:
+        """Reject non-finite float values."""
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("Parameter value must be finite.")
+        return value
+
+
 class RequestedAction(BaseModel):
     """Model-requested spacecraft component command."""
 
+    model_config = ConfigDict(extra="forbid")
+
     component_id: str = Field(min_length=1)
     action_name: str = Field(min_length=1)
-    parameters: dict[str, bool | int | float | str] = Field(default_factory=dict)
+    parameters: list[ActionParameter] = Field(default_factory=list)
+
+    @field_validator("parameters", mode="before")
+    @classmethod
+    def _accept_dict_or_list_parameters(cls, raw: object) -> object:
+        """Accept both key/value dicts and explicit ActionParameter lists."""
+        if isinstance(raw, Mapping):
+            converted: list[dict[str, object]] = []
+            for key, val in raw.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError("Parameter names must be non-empty strings.")
+                converted.append({"name": key, "value": val})
+            return converted
+        return raw
 
     @field_validator("parameters")
     @classmethod
-    def _validate_parameters(
+    def _validate_unique_parameters(
         cls,
-        params: dict[str, bool | int | float | str],
-    ) -> dict[str, bool | int | float | str]:
-        """Reject non-finite float parameters without coercing invalid values."""
-        for key, val in params.items():
-            if not key.strip():
-                raise ValueError("Parameter names must be non-empty.")
-            if isinstance(val, float) and not math.isfinite(val):
-                raise ValueError(f"Parameter {key!r} must be finite.")
+        params: list[ActionParameter],
+    ) -> list[ActionParameter]:
+        """Reject duplicate parameter names in an action request."""
+        seen: set[str] = set()
+        for item in params:
+            if item.name in seen:
+                raise ValueError(f"Duplicate action parameter {item.name!r}.")
+            seen.add(item.name)
         return params
+
+    def parameters_dict(self) -> dict[str, bool | int | float | str]:
+        """Convert explicit parameter entries into a plain engine action dict."""
+        return {item.name: item.value for item in self.parameters}
 
 
 class ParticipantResponse(BaseModel):
     """Structured participant cognition and decision output."""
+
+    model_config = ConfigDict(extra="forbid")
 
     observations_acknowledged: list[str] = Field(default_factory=list)
     hypotheses: list[str] = Field(default_factory=list)
@@ -68,6 +130,123 @@ class ParticipantResponse(BaseModel):
     requested_action: RequestedAction | None = None
     belief_revisions: list[str] = Field(default_factory=list)
     abstain: bool = False
+
+
+_STRIPPED_SCHEMA_KEYS: frozenset[str] = frozenset(
+    {"$defs", "title", "default", "minimum", "maximum", "minLength", "required"}
+)
+
+
+def _normalize_schema_node(
+    node: object,
+    defs: Mapping[str, object],
+    visiting: frozenset[str],
+) -> object:
+    """Resolve local refs and normalize schema nodes for strict decoding."""
+    if isinstance(node, list):
+        return [_normalize_schema_node(item, defs, visiting) for item in node]
+    if not isinstance(node, Mapping):
+        return node
+
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        def_name = ref[len("#/$defs/") :]
+        if def_name in visiting:
+            raise ValueError(f"Recursive schema reference detected for {def_name!r}.")
+        target = defs.get(def_name)
+        if target is None:
+            raise ValueError(f"Unresolved schema definition {def_name!r}.")
+        return _normalize_schema_node(target, defs, visiting | {def_name})
+
+    any_of = node.get("anyOf")
+    if isinstance(any_of, list):
+        raw_variants = [
+            _normalize_schema_node(branch, defs, visiting) for branch in any_of
+        ]
+        has_number = any(
+            isinstance(v, dict) and v.get("type") == "number" for v in raw_variants
+        )
+        deduped: list[object] = []
+        seen_serialized: set[str] = set()
+        for variant in raw_variants:
+            if (
+                has_number
+                and isinstance(variant, dict)
+                and variant == {"type": "integer"}
+            ):
+                continue
+            key = json.dumps(variant, sort_keys=True, separators=(",", ":"))
+            if key not in seen_serialized:
+                seen_serialized.add(key)
+                deduped.append(variant)
+        return {"anyOf": deduped}
+
+    out: dict[str, object] = {}
+    for key, val in node.items():
+        if key in _STRIPPED_SCHEMA_KEYS:
+            continue
+        if key == "properties" and isinstance(val, Mapping):
+            props = {
+                str(prop_name): _normalize_schema_node(prop_schema, defs, visiting)
+                for prop_name, prop_schema in val.items()
+            }
+            out["properties"] = props
+            out["required"] = list(props.keys())
+        elif key == "items":
+            out["items"] = _normalize_schema_node(val, defs, visiting)
+        elif key == "additionalProperties" and isinstance(val, Mapping):
+            out["additionalProperties"] = _normalize_schema_node(val, defs, visiting)
+        else:
+            out[str(key)] = val
+
+    if out.get("type") == "object" and "properties" in out:
+        out["additionalProperties"] = False
+        if "required" not in out and isinstance(out["properties"], dict):
+            out["required"] = list(out["properties"].keys())
+
+    return out
+
+
+def build_participant_response_json_schema() -> dict[str, object]:
+    """Generate a strict, self-contained JSON Schema from ParticipantResponse."""
+    raw = ParticipantResponse.model_json_schema()
+    raw_defs = raw.get("$defs")
+    defs = raw_defs if isinstance(raw_defs, Mapping) else {}
+    normalized = _normalize_schema_node(raw, defs, frozenset())
+    assert isinstance(normalized, dict)
+    return normalized
+
+
+def build_participant_response_format(
+    *,
+    strict: bool = True,
+) -> JsonSchemaResponseFormat:
+    """Build the provider-independent response schema descriptor."""
+    schema = build_participant_response_json_schema()
+    return JsonSchemaResponseFormat(
+        name="participant_response",
+        schema=schema,
+        strict=strict,
+        description=(
+            "Structured ASL participant observation, hypothesis, "
+            "prediction, belief revision, and spacecraft action output."
+        ),
+    )
+
+
+def compute_response_schema_hash(schema: Mapping[str, object]) -> str:
+    """Compute a deterministic SHA-256 hash for a response JSON Schema."""
+    encoded = json.dumps(schema, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+@dataclass(frozen=True, slots=True)
+class ParticipantParseResult:
+    """Outcome of parsing and validating one raw participant model response."""
+
+    response: ParticipantResponse | None
+    error: str | None = None
+    failure_kind: ParseFailureKind | None = None
 
 
 def _extract_json_text(raw_text: str) -> str:
@@ -85,33 +264,91 @@ def _extract_json_text(raw_text: str) -> str:
     return stripped
 
 
-def parse_participant_response(
+def _looks_like_truncated_json(candidate: str, exc: json.JSONDecodeError) -> bool:
+    """Return True when JSON decoding failed due to unexpected end-of-stream."""
+    trimmed = candidate.rstrip()
+    if not trimmed.startswith(("{", "[")):
+        return False
+    if "Unterminated string" in exc.msg:
+        tail = trimmed[exc.pos + 1 :]
+        return "}" not in tail and "]" not in tail
+    return exc.pos >= len(trimmed) - 1
+
+
+def validate_participant_response(
     raw_text: str,
-) -> tuple[ParticipantResponse | None, str | None]:
-    """Parse and validate raw model output without silently repairing errors."""
+    *,
+    finish_reason: str | None = None,
+) -> ParticipantParseResult:
+    """Validate raw model output and distinguish truncation from schema faults."""
+    normalized_reason = (finish_reason or "").strip().lower()
+    if normalized_reason in ("length", "max_tokens"):
+        return ParticipantParseResult(
+            response=None,
+            error=(
+                "Model response truncated at token limit "
+                f"(finish_reason={finish_reason!r})."
+            ),
+            failure_kind="truncated",
+        )
+
     candidate = _extract_json_text(raw_text)
     if not candidate:
-        return None, "Model returned empty response."
+        return ParticipantParseResult(
+            response=None,
+            error="Model returned empty response.",
+            failure_kind="empty",
+        )
+
     try:
         parsed_obj = json.loads(candidate)
-    except ValueError as exc:
-        return None, f"Invalid JSON response: {exc}"
+    except json.JSONDecodeError as exc:
+        if _looks_like_truncated_json(candidate, exc):
+            return ParticipantParseResult(
+                response=None,
+                error=f"Truncated JSON response: {exc}",
+                failure_kind="truncated",
+            )
+        return ParticipantParseResult(
+            response=None,
+            error=f"Invalid JSON response: {exc}",
+            failure_kind="malformed_json",
+        )
 
     if not isinstance(parsed_obj, dict):
-        return None, "Participant response JSON must be an object."
+        return ParticipantParseResult(
+            response=None,
+            error="Participant response JSON must be an object.",
+            failure_kind="malformed_json",
+        )
 
     try:
         response = ParticipantResponse.model_validate(parsed_obj)
     except ValidationError as exc:
-        return None, f"Schema validation failed: {exc}"
-
-    if response.abstain and response.requested_action is not None:
-        return (
-            None,
-            "Invalid response: cannot set abstain=true and requested_action.",
+        return ParticipantParseResult(
+            response=None,
+            error=f"Schema validation failed: {exc}",
+            failure_kind="schema_validation",
         )
 
-    return response, None
+    if response.abstain and response.requested_action is not None:
+        return ParticipantParseResult(
+            response=None,
+            error="Invalid response: cannot set abstain=true and requested_action.",
+            failure_kind="semantic_validation",
+        )
+
+    return ParticipantParseResult(response=response)
+
+
+def parse_participant_response(
+    raw_text: str,
+    *,
+    finish_reason: str | None = None,
+) -> tuple[ParticipantResponse | None, str | None]:
+    """Parse and validate raw model output without silently repairing errors."""
+    result = validate_participant_response(raw_text, finish_reason=finish_reason)
+    return result.response, result.error
 
 
 def build_participant_system_instructions(
@@ -131,7 +368,8 @@ def build_participant_system_instructions(
             "('numerical'|'directional'|'categorical'), expected_value, "
             "horizon_ticks, confidence (0.0-1.0), target_id}\n"
             "- uncertainty: string or number describing uncertainty\n"
-            "- requested_action: null or {component_id, action_name, parameters}\n"
+            "- requested_action: null or {component_id, action_name, "
+            "parameters: list of {name, value}}\n"
             "- belief_revisions: list of updated beliefs when evidence conflicts\n"
             "- abstain: boolean (true when abstaining with requested_action=null)"
         ),

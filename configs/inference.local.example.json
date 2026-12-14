@@ -6,6 +6,7 @@
       "backend_type": "openai_compatible",
       "base_url": "http://127.0.0.1:8080/v1",
       "model_id": "mlx-community/gemma-4-e2b-it-4bit",
+      "native_structured_output": false,
       "timeout_s": 60.0,
       "sampling": {
         "temperature": 0.2,
@@ -18,6 +19,7 @@
       "backend_type": "openai_compatible",
       "base_url": "http://127.0.0.1:11434/v1",
       "model_id": "gemma4:e2b",
+      "native_structured_output": false,
       "timeout_s": 60.0
     },
     {
@@ -25,6 +27,7 @@
       "backend_type": "openai_compatible",
       "base_url": "http://127.0.0.1:1234/v1",
       "model_id": "gemma-4-e2b",
+      "native_structured_output": true,
       "timeout_s": 60.0
     }
   ]

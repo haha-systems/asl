@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "@/app/App";
 import { GraphMemoryView } from "@/features/memory/GraphMemoryView";
@@ -7,6 +7,7 @@ import { ModelResponseViewer } from "@/features/cognition/ModelResponseViewer";
 import { PredictionsView } from "@/features/predictions/PredictionsView";
 import { ExperimentControls } from "@/features/experiments/ExperimentControls";
 import { ExperimentsView } from "@/features/experiments/ExperimentsView";
+import { NewExperimentDialog } from "@/features/experiments/NewExperimentDialog";
 import { SpacecraftView } from "@/features/spacecraft/SpacecraftView";
 import type { SpacecraftStateSnapshot } from "@/types/api";
 
@@ -229,52 +230,101 @@ describe("ASL Research Console", () => {
   });
 
   it("renders ExperimentsView manifest context_policy safely", () => {
+    const manifestItem = {
+      run_id: "run-abc12345",
+      branch_id: "main",
+      protocol_id: "asl_default",
+      protocol_version: "1.0.0",
+      scenario_id: "odyssey_human_spacecraft",
+      scenario_version: "1.1.0",
+      scenario_compatibility_id: "compat-1",
+      asl_git_commit: null,
+      simulation_seed: 101,
+      inference_seed: null,
+      model_id: "scripted-exp_c_thermal",
+      model_revision: null,
+      backend_name: "scripted",
+      backend_version: "1.0.0",
+      backend_endpoint: "scripted://local",
+      model_precision: null,
+      model_quantization: null,
+      sampling: {},
+      output_mode: "native_json_schema",
+      response_schema_name: "participant_response",
+      response_schema_hash: "sha256:abcdef1234567890",
+      context_policy: { policy: "bounded", max_turns: 6 },
+      participant_instructions: "Observe",
+      operating_manual_version: "1.1.0",
+      operating_manual_hash: "sha256:abc",
+      scheduled_interventions: [],
+      budgets: {},
+      evaluation_config: {},
+      reference_experiment_id: "exp_c_thermal",
+      parent_run_id: null,
+      parent_checkpoint_id: null,
+      started_at_utc: "2026-12-14T00:00:00Z",
+      completed_at_utc: null,
+      completion_status: "created",
+      is_active: true,
+    };
     render(
       <ExperimentsView
-        experiments={[
-          {
-            run_id: "run-abc12345",
-            branch_id: "main",
-            protocol_id: "asl_default",
-            protocol_version: "1.0.0",
-            scenario_id: "odyssey_human_spacecraft",
-            scenario_version: "1.1.0",
-            scenario_compatibility_id: "compat-1",
-            asl_git_commit: null,
-            simulation_seed: 101,
-            inference_seed: null,
-            model_id: "scripted-exp_c_thermal",
-            model_revision: null,
-            backend_name: "scripted",
-            backend_version: "1.0.0",
-            backend_endpoint: "scripted://local",
-            model_precision: null,
-            model_quantization: null,
-            sampling: {},
-            context_policy: { policy: "bounded", max_turns: 6 },
-            participant_instructions: "Observe",
-            operating_manual_version: "1.1.0",
-            operating_manual_hash: "sha256:abc",
-            scheduled_interventions: [],
-            budgets: {},
-            evaluation_config: {},
-            reference_experiment_id: "exp_c_thermal",
-            parent_run_id: null,
-            parent_checkpoint_id: null,
-            started_at_utc: "2026-12-14T00:00:00Z",
-            completed_at_utc: null,
-            completion_status: "created",
-            is_active: true,
-          },
-        ]}
+        experiments={[manifestItem]}
         activeRunId="run-abc12345"
-        activeManifest={null}
+        activeManifest={manifestItem}
         onSelectRun={() => {}}
         onOpenPlayback={() => {}}
         onExportRun={async () => null}
       />,
     );
     expect(screen.getByText("run-abc1 (main)")).toBeInTheDocument();
-    expect(screen.getByText(/bounded/)).toBeInTheDocument();
+    expect(screen.getAllByText(/bounded/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("native_json_schema").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("submits native_structured_output and output_mode from NewExperimentDialog", async () => {
+    const onCreate = vi.fn(async () => {});
+    render(
+      <NewExperimentDialog
+        open
+        onClose={() => {}}
+        scenarios={[]}
+        referenceExperiments={[]}
+        initialBackend={{
+          backend_type: "openai_compatible",
+          base_url: "http://127.0.0.1:1234/v1",
+          model_id: "gemma-4-e2b",
+          timeout_s: 60,
+          scripted_experiment_id: "exp_a_nominal",
+          scripted_chunk_delay_s: 0,
+          native_structured_output: true,
+        }}
+        backendTestResult={null}
+        onTestBackend={async () => ({
+          available: true,
+          backend_name: "openai_compatible",
+          backend_version: "1.0.0",
+          endpoint: "http://127.0.0.1:1234/v1",
+          error: null,
+          capabilities: { native_structured_output: true },
+          models: [],
+        })}
+        onCreate={onCreate}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Create Experiment" }));
+    await waitFor(() =>
+      expect(onCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backend: expect.objectContaining({
+            backend_type: "openai_compatible",
+            native_structured_output: true,
+          }),
+          protocol: expect.objectContaining({
+            output_mode: "auto",
+          }),
+        }),
+      ),
+    );
   });
 });

@@ -8,6 +8,7 @@ export interface BackendConfigPayload {
   timeout_s: number;
   scripted_experiment_id: string;
   scripted_chunk_delay_s: number;
+  native_structured_output: boolean;
 }
 
 export interface ModelDescriptor {
@@ -89,6 +90,10 @@ export interface ExperimentManifest {
   model_precision: string | null;
   model_quantization: string | null;
   sampling: Record<string, unknown>;
+  output_mode?: string;
+  response_schema_name?: string | null;
+  response_schema_hash?: string | null;
+  response_schema?: Record<string, unknown> | null;
   context_policy: Record<string, unknown>;
   participant_instructions: string;
   operating_manual_version: string | null;

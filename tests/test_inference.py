@@ -14,6 +14,8 @@ from asl.inference import (
     InferenceRequest,
     InferenceResponseError,
     InferenceResult,
+    InferenceSchemaError,
+    JsonSchemaResponseFormat,
     OpenAICompatibleBackend,
     OpenAICompatibleConfig,
     SamplingConfig,
@@ -222,3 +224,167 @@ async def test_openai_compatible_backend_handles_unavailable_and_malformed() -> 
     with pytest.raises(InferenceResponseError, match="Malformed JSON"):
         async for _chunk, _res in bad_backend.generate_stream(_sample_request("bad")):
             pass
+
+
+async def test_native_structured_output_payload_streaming_and_rejections() -> None:
+    """Verify native json_schema payloads, streaming, and explicit schema errors."""
+    schema_format = JsonSchemaResponseFormat(
+        name="participant_response",
+        schema={
+            "type": "object",
+            "properties": {"abstain": {"type": "boolean"}},
+            "required": ["abstain"],
+            "additionalProperties": False,
+        },
+        strict=True,
+    )
+    seen_payloads: list[dict[str, object]] = []
+    structured_payload = {
+        "observations_acknowledged": ["obs-0"],
+        "hypotheses": ["Pump flow is low"],
+        "reported_rationale": "Adjust scrubber rate.",
+        "predictions": [
+            {
+                "component_id": "habitat",
+                "property_name": "co2_fraction",
+                "kind": "directional",
+                "expected_value": "down",
+                "horizon_ticks": 2,
+                "confidence": 0.9,
+                "target_id": None,
+            }
+        ],
+        "uncertainty": 0.1,
+        "requested_action": {
+            "component_id": "co2_scrubber",
+            "action_name": "set_scrub_rate",
+            "parameters": [{"name": "scrub_setting", "value": 0.8}],
+        },
+        "belief_revisions": [],
+        "abstain": False,
+    }
+    encoded_structured = json.dumps(structured_payload)
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if body.get("stream") and "stream_options" in body:
+            return httpx.Response(400, json={"error": "stream_options unsupported"})
+        if body.get("stream"):
+            half = len(encoded_structured) // 2
+            c1 = json.dumps(
+                {"choices": [{"delta": {"content": encoded_structured[:half]}}]}
+            )
+            c2 = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "delta": {"content": encoded_structured[half:]},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                }
+            )
+            sse = f"data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"
+            return httpx.Response(
+                200,
+                content=sse.encode("utf-8"),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": encoded_structured},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    prompt_cfg = OpenAICompatibleConfig(
+        base_url="http://127.0.0.1:1234/v1",
+        model_id="gemma-4-e2b",
+        native_structured_output=False,
+    )
+    prompt_backend = OpenAICompatibleBackend(
+        prompt_cfg,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    assert prompt_backend.capabilities().native_structured_output is False
+    req_with_schema = InferenceRequest(
+        request_id="req-structured",
+        model_id="gemma-4-e2b",
+        messages=_sample_request().messages,
+        sampling=SamplingConfig(temperature=0.1, max_tokens=256),
+        response_schema=schema_format,
+    )
+    assert "response_format" not in prompt_backend._build_chat_payload(
+        req_with_schema,
+        stream=False,
+    )
+
+    native_cfg = OpenAICompatibleConfig(
+        base_url="http://127.0.0.1:1234/v1",
+        model_id="gemma-4-e2b",
+        native_structured_output=True,
+    )
+    assert native_cfg.sanitized_dict()["native_structured_output"] is True
+    native_backend = OpenAICompatibleBackend(
+        native_cfg,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    assert native_backend.capabilities().native_structured_output is True
+
+    # Non-streaming supplies response_format.type == "json_schema".
+    res = await native_backend.generate(req_with_schema)
+    assert json.loads(res.raw_text) == structured_payload
+    assert seen_payloads[-1]["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "participant_response",
+            "strict": True,
+            "schema": schema_format.schema,
+        },
+    }
+
+    # Streaming preserves response_format even when retrying without stream_options.
+    stream_res: InferenceResult | None = None
+    async for _chunk, final in native_backend.generate_stream(req_with_schema):
+        if final is not None:
+            stream_res = final
+    assert stream_res is not None
+    assert json.loads(stream_res.raw_text) == structured_payload
+    assert "response_format" in seen_payloads[-1]
+
+    # Server schema rejection must raise InferenceSchemaError with zero silent fallback.
+    reject_payloads: list[dict[str, object]] = []
+
+    def reject_handler(request: httpx.Request) -> httpx.Response:
+        reject_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            400,
+            json={"error": "Unsupported response_format json_schema"},
+        )
+
+    reject_backend = OpenAICompatibleBackend(
+        native_cfg,
+        transport=httpx.MockTransport(reject_handler),
+    )
+    with pytest.raises(InferenceSchemaError, match="rejected response schema"):
+        await reject_backend.generate(req_with_schema)
+    assert len(reject_payloads) == 1
+
+    with pytest.raises(InferenceSchemaError, match="rejected response schema"):
+        async for _chunk, _final in reject_backend.generate_stream(req_with_schema):
+            pass
+    # Only one streaming attempt occurred; never fell back without response_format.
+    assert len(reject_payloads) == 2
+
+    # Scripted backend exposes configurable native_structured_output capability.
+    scripted_native = ScriptedInferenceBackend(
+        replies=(ScriptedReply(text='{"abstain": true}'),),
+        native_structured_output=True,
+    )
+    assert scripted_native.capabilities().native_structured_output is True

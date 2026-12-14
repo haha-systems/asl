@@ -106,6 +106,7 @@ class ExperimentProtocolConfig(BaseModel):
     enable_prediction: bool = True
     enable_action: bool = True
     enable_post_outcome_revision: bool = False
+    output_mode: Literal["auto", "native_json_schema", "prompt_json"] = "auto"
     tick_delay_s: float = Field(default=0.0, ge=0.0)
     pause_policy: PausePolicy = PausePolicy.FINISH_CURRENT_INFERENCE
     retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)

@@ -33,12 +33,13 @@ ASL starts normally even when no model server is running yet. You can run script
 1. Open `http://127.0.0.1:5173` in your browser.
 2. Click **New Run** in the top header.
 3. Choose scenario `odyssey_human_spacecraft` and a reference experiment (start with **Experiment A — Nominal** or **Experiment C — Thermal Fault**).
-4. Set **Provider Mode** to `OpenAI-Compatible HTTP` and enter your endpoint URL (e.g. `http://127.0.0.1:8080/v1`). Leave API key empty unless required. API keys are never written to disk or manifests.
-5. Click **Test Connection**. Confirm status shows `CONNECTED` and pick your Gemma 4 E2B model from the discovered model selector.
-6. Set sampling parameters (recommended baseline: `temperature=0.2`, `top_p=0.95`, `max_tokens=1024`), context policy (`bounded` or `full`), and tick budget (`max_ticks=12`).
-7. Click **Create Experiment**, then click **Start** (or **Step** for single-tick inspection).
-8. Observe live telemetry in **Spacecraft**, live streamed outputs and reported rationale in **Cognition**, and pre-execution prediction accuracy in **Predictions**.
-9. Click **Fault** in the top bar at any time to inject an immediate or scheduled researcher fault (such as `coolant_pump_failure`), and observe the model's diagnosis and action decisions.
-10. Use **Checkpoint** in the right inspector panel to save state and **Branch** into an isolated evaluation branch (`eval_branch_1`).
-11. Click **Stop** or let the budget finish, then export **JSONL** from **Experiments** or open **Playback** to step through the recorded timeline without re-running inference.
-12. Repeat the run with the same simulation seed and a different **Context Policy** (`full` vs `bounded` vs `stateless`) to compare baseline behaviours.
+4. Set **Provider Mode** to `OpenAI-Compatible HTTP` and enter your endpoint URL (e.g. `http://127.0.0.1:1234/v1` for LM Studio or `http://127.0.0.1:8080/v1` for MLX LM). Leave API key empty unless required. API keys are never written to disk or manifests.
+5. Keep **Native JSON Schema structured output (LM Studio / OpenAI)** checked when using LM Studio or servers supporting `response_format.type = "json_schema"`. Uncheck it (or select `Prompt-based JSON only` under **Output Mode**) for servers that do not support `json_schema`.
+6. Click **Test Connection**. Confirm status shows `CONNECTED` and pick your Gemma 4 E2B model from the discovered model selector.
+7. Set sampling parameters (recommended baseline: `temperature=0.2`, `top_p=0.95`, `max_tokens=1024`), context policy (`bounded` or `full`), and tick budget (`max_ticks=12`).
+8. Click **Create Experiment**, then click **Start** (or **Step** for single-tick inspection).
+9. Observe live telemetry in **Spacecraft**, live streamed outputs and reported rationale in **Cognition**, and pre-execution prediction accuracy in **Predictions**.
+10. Click **Fault** in the top bar at any time to inject an immediate or scheduled researcher fault (such as `coolant_pump_failure`), and observe the model's diagnosis and action decisions.
+11. Use **Checkpoint** in the right inspector panel to save state and **Branch** into an isolated evaluation branch (`eval_branch_1`).
+12. Click **Stop** or let the budget finish, then export **JSONL** from **Experiments** or open **Playback** to step through the recorded timeline without re-running inference.
+13. Repeat the run with the same simulation seed and a different **Context Policy** (`full` vs `bounded` vs `stateless`) to compare baseline behaviours.

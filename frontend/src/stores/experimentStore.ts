@@ -46,6 +46,7 @@ const DEFAULT_BACKEND: BackendConfigPayload = {
   timeout_s: 60,
   scripted_experiment_id: "exp_a_nominal",
   scripted_chunk_delay_s: 0.01,
+  native_structured_output: false,
 };
 
 let state: ExperimentStoreState = {

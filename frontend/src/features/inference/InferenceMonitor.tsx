@@ -151,6 +151,12 @@ export function InferenceMonitor({
                   mono: true,
                 },
                 {
+                  key: "out_mode",
+                  label: "Output Mode",
+                  value: manifest?.output_mode ?? "prompt_json",
+                  mono: true,
+                },
+                {
                   key: "last_tok",
                   label: "Last Request Tokens (In / Out)",
                   value:
@@ -203,8 +209,18 @@ export function InferenceMonitor({
             {
               key: "type",
               header: "Failure Type",
-              width: "w-44",
-              render: (r) => <StatusIndicator compact tone="fault" label={r.event_type} />,
+              width: "w-48",
+              render: (r) => (
+                <StatusIndicator
+                  compact
+                  tone="fault"
+                  label={
+                    r.payload.failure_kind
+                      ? `${r.event_type}:${String(r.payload.failure_kind)}`
+                      : r.event_type
+                  }
+                />
+              ),
             },
             {
               key: "err",

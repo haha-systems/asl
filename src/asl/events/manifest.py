@@ -104,6 +104,10 @@ class ExperimentManifest(BaseModel):
     model_precision: str | None = None
     model_quantization: str | None = None
     sampling: dict[str, Any] = Field(default_factory=dict)
+    output_mode: str = "prompt_json"
+    response_schema_name: str | None = None
+    response_schema_hash: str | None = None
+    response_schema: dict[str, Any] | None = None
     context_policy: dict[str, Any] = Field(default_factory=dict)
     participant_instructions: str = ""
     operating_manual_version: str | None = None

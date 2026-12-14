@@ -3,6 +3,7 @@
   "backend_type": "openai_compatible",
   "base_url": "http://mac-mini.local:8080/v1",
   "model_id": "mlx-community/gemma-4-e2b-it-4bit",
+  "native_structured_output": true,
   "api_key": null,
   "timeout_s": 120.0,
   "sampling": {

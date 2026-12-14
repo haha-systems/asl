@@ -151,3 +151,37 @@ def test_server_lifecycle_websocket_reconnect_interventions_and_export(
         assert playback_res.status_code == 200
         assert playback_res.json()["mode"] == "recorded_playback"
         assert len(playback_res.json()["frames"]) == len(final_events)
+
+        # 5. Structured output flag propagates through backend test and run manifest.
+        structured_test = client.post(
+            "/api/backends/test",
+            json={
+                "backend_type": "scripted",
+                "scripted_experiment_id": "exp_a_nominal",
+                "native_structured_output": True,
+            },
+        )
+        assert structured_test.status_code == 200
+        assert (
+            structured_test.json()["capabilities"]["native_structured_output"] is True
+        )
+
+        structured_run = client.post(
+            "/api/experiments",
+            json={
+                "scenario_id": "odyssey_human_spacecraft",
+                "reference_experiment_id": "exp_a_nominal",
+                "backend": {
+                    "backend_type": "scripted",
+                    "scripted_experiment_id": "exp_a_nominal",
+                    "native_structured_output": True,
+                },
+                "protocol": {"output_mode": "native_json_schema"},
+            },
+        )
+        assert structured_run.status_code == 200
+        manifest = structured_run.json()["manifest"]
+        assert manifest["output_mode"] == "native_json_schema"
+        assert manifest["response_schema_name"] == "participant_response"
+        assert manifest["response_schema_hash"].startswith("sha256:")
+        assert manifest["response_schema"]["additionalProperties"] is False

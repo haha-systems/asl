@@ -15,6 +15,7 @@ class BackendConfigPayload(BaseModel):
     timeout_s: float = Field(default=60.0, gt=0.0)
     scripted_experiment_id: str = "exp_a_nominal"
     scripted_chunk_delay_s: float = Field(default=0.0, ge=0.0)
+    native_structured_output: bool = False
 
 
 class CreateExperimentRequest(BaseModel):

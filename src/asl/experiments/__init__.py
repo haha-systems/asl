@@ -23,15 +23,23 @@ from asl.experiments.reference import (
 )
 from asl.experiments.runner import ExperimentRunner
 from asl.experiments.schemas import (
+    ActionParameter,
+    ParseFailureKind,
+    ParticipantParseResult,
     ParticipantResponse,
     PredictionSpec,
     RequestedAction,
+    build_participant_response_format,
+    build_participant_response_json_schema,
     build_participant_system_instructions,
+    compute_response_schema_hash,
     format_observation_prompt,
     parse_participant_response,
+    validate_participant_response,
 )
 
 __all__: list[str] = [
+    "ActionParameter",
     "BudgetUsage",
     "ContextBuildResult",
     "ContextConfig",
@@ -45,6 +53,8 @@ __all__: list[str] = [
     "ExperimentProtocolConfig",
     "ExperimentRunner",
     "ExperimentStatus",
+    "ParseFailureKind",
+    "ParticipantParseResult",
     "ParticipantResponse",
     "PausePolicy",
     "PredictionRecord",
@@ -53,10 +63,14 @@ __all__: list[str] = [
     "ReferenceExperimentSpec",
     "RequestedAction",
     "RetryPolicy",
+    "build_participant_response_format",
+    "build_participant_response_json_schema",
     "build_participant_system_instructions",
     "build_scripted_participant_backend",
+    "compute_response_schema_hash",
     "format_observation_prompt",
     "get_reference_experiment",
     "list_reference_experiments",
     "parse_participant_response",
+    "validate_participant_response",
 ]

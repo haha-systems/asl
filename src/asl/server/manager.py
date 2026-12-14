@@ -55,6 +55,7 @@ def build_backend_from_payload(payload: BackendConfigPayload) -> InferenceBacken
         return build_scripted_participant_backend(
             payload.scripted_experiment_id,
             chunk_delay_s=payload.scripted_chunk_delay_s,
+            native_structured_output=payload.native_structured_output,
         )
     return OpenAICompatibleBackend(
         OpenAICompatibleConfig(
@@ -62,6 +63,7 @@ def build_backend_from_payload(payload: BackendConfigPayload) -> InferenceBacken
             model_id=payload.model_id,
             api_key=payload.api_key,
             timeout_s=payload.timeout_s,
+            native_structured_output=payload.native_structured_output,
         )
     )
 

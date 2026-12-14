@@ -6,6 +6,7 @@ from typing import Literal
 type InferenceRole = Literal["system", "user", "assistant"]
 type UsageSource = Literal["backend_reported", "client_estimated", "unavailable"]
 type MeasurementSource = Literal["backend_reported", "client_measured", "unavailable"]
+type StructuredOutputMode = Literal["prompt_json", "native_json_schema"]
 
 
 class InferenceError(Exception):
@@ -26,6 +27,10 @@ class InferenceCancelledError(InferenceError):
 
 class InferenceResponseError(InferenceError):
     """Error raised when an inference server returns an invalid payload."""
+
+
+class InferenceSchemaError(InferenceResponseError):
+    """Error raised when an inference server rejects a supplied response schema."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +116,16 @@ class InferenceMetrics:
 
 
 @dataclass(frozen=True, slots=True)
+class JsonSchemaResponseFormat:
+    """Provider-independent JSON Schema constraint for structured model output."""
+
+    name: str
+    schema: dict[str, object]
+    strict: bool = True
+    description: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class InferenceRequest:
     """Complete immutable request passed to an inference backend."""
 
@@ -120,6 +135,7 @@ class InferenceRequest:
     sampling: SamplingConfig = field(default_factory=SamplingConfig)
     context_limit_tokens: int | None = None
     timeout_s: float = 60.0
+    response_schema: JsonSchemaResponseFormat | None = None
 
 
 @dataclass(frozen=True, slots=True)

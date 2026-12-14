@@ -192,6 +192,20 @@ export function ExperimentsView({
                   mono: true,
                 },
                 {
+                  key: "output_mode",
+                  label: "Output Mode",
+                  value: activeManifest.output_mode ?? "prompt_json",
+                  mono: true,
+                },
+                {
+                  key: "schema_hash",
+                  label: "Response Schema",
+                  value: activeManifest.response_schema_hash
+                    ? `${activeManifest.response_schema_name ?? "schema"} (${activeManifest.response_schema_hash.slice(0, 18)}...)`
+                    : "none (prompt-based)",
+                  mono: true,
+                },
+                {
                   key: "manual",
                   label: "Manual Hash",
                   value: activeManifest.operating_manual_hash

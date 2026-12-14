@@ -39,9 +39,11 @@ from asl.experiments.protocol import (
     PausePolicy,
 )
 from asl.experiments.schemas import (
+    build_participant_response_format,
     build_participant_system_instructions,
+    compute_response_schema_hash,
     format_observation_prompt,
-    parse_participant_response,
+    validate_participant_response,
 )
 from asl.inference import (
     InferenceBackend,
@@ -50,7 +52,10 @@ from asl.inference import (
     InferenceMessage,
     InferenceRequest,
     InferenceResult,
+    InferenceSchemaError,
+    JsonSchemaResponseFormat,
     SamplingConfig,
+    StructuredOutputMode,
 )
 from asl.scenarios.human.manual import ManualRecord
 
@@ -152,6 +157,32 @@ class ExperimentRunner:
             if manual_hash is not None
             else (compute_manual_hash() if self._manual_records else None)
         )
+        backend_caps = backend.capabilities()
+        if (
+            protocol.output_mode == "native_json_schema"
+            and not backend_caps.native_structured_output
+        ):
+            raise ValueError(
+                "Protocol requested native_json_schema output mode, "
+                "but backend does not support native structured output."
+            )
+        use_native_schema = (
+            protocol.output_mode != "prompt_json"
+            and backend_caps.native_structured_output
+        )
+        self._effective_output_mode: StructuredOutputMode = (
+            "native_json_schema" if use_native_schema else "prompt_json"
+        )
+        self._response_schema: JsonSchemaResponseFormat | None = (
+            build_participant_response_format(strict=True)
+            if use_native_schema
+            else None
+        )
+        self._response_schema_hash: str | None = (
+            compute_response_schema_hash(self._response_schema.schema)
+            if self._response_schema is not None
+            else None
+        )
         self._run_id = run_id or str(uuid4())
         self._branch_id = branch_id
         self._event_listener = event_listener
@@ -228,6 +259,18 @@ class ExperimentRunner:
                 "seed": self._sampling.seed,
                 "stop": list(self._sampling.stop),
             },
+            output_mode=self._effective_output_mode,
+            response_schema_name=(
+                self._response_schema.name
+                if self._response_schema is not None
+                else None
+            ),
+            response_schema_hash=self._response_schema_hash,
+            response_schema=(
+                self._response_schema.schema
+                if self._response_schema is not None
+                else None
+            ),
             context_policy=protocol.context.model_dump(),
             participant_instructions=instructions,
             operating_manual_version=self._manual_version,
@@ -534,6 +577,7 @@ class ExperimentRunner:
                     model_id=self._model_id,
                     messages=final_messages,
                     sampling=self._sampling,
+                    response_schema=self._response_schema,
                 )
                 req_event = await self._emit(
                     event_type=ExperimentEventType.INFERENCE_REQUESTED,
@@ -546,6 +590,23 @@ class ExperimentRunner:
                         "request_id": request_id,
                         "attempt": attempt,
                         "model_id": request.model_id,
+                        "output_mode": self._effective_output_mode,
+                        "response_schema_name": (
+                            self._response_schema.name
+                            if self._response_schema is not None
+                            else None
+                        ),
+                        "response_schema_hash": self._response_schema_hash,
+                        "response_schema_strict": (
+                            self._response_schema.strict
+                            if self._response_schema is not None
+                            else None
+                        ),
+                        "response_schema": (
+                            self._response_schema.schema
+                            if self._response_schema is not None
+                            else None
+                        ),
                         "dropped_turns": ctx_build.dropped_turns,
                         "context_chars": ctx_build.total_chars,
                         "messages": [
@@ -601,6 +662,10 @@ class ExperimentRunner:
                 except InferenceError as exc:
                     self._cancel_event = None
                     self._budget.inference_requests += 1
+                    is_schema_error = isinstance(exc, InferenceSchemaError)
+                    failure_kind = (
+                        "schema_rejected" if is_schema_error else type(exc).__name__
+                    )
                     await self._emit(
                         event_type=ExperimentEventType.INFERENCE_FAILED,
                         source=EventSource.INFERENCE,
@@ -611,11 +676,18 @@ class ExperimentRunner:
                         payload={
                             "request_id": request_id,
                             "attempt": attempt,
+                            "failure_kind": failure_kind,
+                            "output_mode": self._effective_output_mode,
+                            "response_schema_name": (
+                                self._response_schema.name
+                                if self._response_schema is not None
+                                else None
+                            ),
                             "error": str(exc),
                         },
                     )
                     retry_feedback = f"Inference error: {exc}"
-                    if attempt + 1 >= max_attempts:
+                    if is_schema_error or attempt + 1 >= max_attempts:
                         self._predictions.finalize_unresolved()
                         self._update_status(ExperimentStatus.FAILED)
                         await self._emit(
@@ -624,7 +696,10 @@ class ExperimentRunner:
                             visibility=EventVisibility.SYSTEM,
                             tick=obs.tick,
                             correlation_id=cycle_corr,
-                            payload={"error": str(exc)},
+                            payload={
+                                "error": str(exc),
+                                "failure_kind": failure_kind,
+                            },
                         )
                         return self._status
                     continue
@@ -649,6 +724,13 @@ class ExperimentRunner:
                     payload={
                         "request_id": request_id,
                         "model_id": final_result.model_id,
+                        "output_mode": self._effective_output_mode,
+                        "response_schema_name": (
+                            self._response_schema.name
+                            if self._response_schema is not None
+                            else None
+                        ),
+                        "response_schema_hash": self._response_schema_hash,
                         "raw_text": final_result.raw_text,
                         "reasoning_text": final_result.reasoning_text,
                         "finish_reason": final_result.finish_reason,
@@ -680,8 +762,11 @@ class ExperimentRunner:
                     payload=self._budget.model_dump(),
                 )
 
-                parsed, parse_error = parse_participant_response(final_result.raw_text)
-                if parsed is None:
+                parse_res = validate_participant_response(
+                    final_result.raw_text,
+                    finish_reason=final_result.finish_reason,
+                )
+                if parse_res.response is None:
                     await self._emit(
                         event_type=ExperimentEventType.PARTICIPANT_PARSE_FAILED,
                         source=EventSource.RUNNER,
@@ -692,13 +777,22 @@ class ExperimentRunner:
                         payload={
                             "request_id": request_id,
                             "attempt": attempt,
-                            "error": parse_error,
+                            "failure_kind": parse_res.failure_kind,
+                            "finish_reason": final_result.finish_reason,
+                            "output_mode": self._effective_output_mode,
+                            "error": parse_res.error,
                             "raw_text": final_result.raw_text,
                         },
                     )
-                    retry_feedback = parse_error
+                    if parse_res.failure_kind == "truncated":
+                        retry_feedback = (
+                            "Previous response was truncated at the token limit. "
+                            "Respond with a shorter, complete JSON object."
+                        )
+                    else:
+                        retry_feedback = parse_res.error
                     continue
-                parsed_response = parsed
+                parsed_response = parse_res.response
                 break
 
             action_outcome_str: str | None = None
@@ -794,10 +888,11 @@ class ExperimentRunner:
                         return self._status
 
                     req_act = parsed_response.requested_action
+                    req_params = req_act.parameters_dict()
                     engine_action = Action(
                         component_id=req_act.component_id,
                         action_name=req_act.action_name,
-                        parameters=req_act.parameters,
+                        parameters=req_params,
                     )
                     action_res = self._participant.act(engine_action)
                     await self._emit(
@@ -810,7 +905,7 @@ class ExperimentRunner:
                         payload={
                             "component_id": req_act.component_id,
                             "action_name": req_act.action_name,
-                            "parameters": dict(req_act.parameters),
+                            "parameters": dict(req_params),
                             "accepted": action_res.accepted,
                             "reason": action_res.reason,
                         },
@@ -831,7 +926,7 @@ class ExperimentRunner:
                             payload={
                                 "component_id": req_act.component_id,
                                 "action_name": req_act.action_name,
-                                "parameters": dict(req_act.parameters),
+                                "parameters": dict(req_params),
                             },
                         )
                     else:
@@ -849,7 +944,7 @@ class ExperimentRunner:
                             payload={
                                 "component_id": req_act.component_id,
                                 "action_name": req_act.action_name,
-                                "parameters": dict(req_act.parameters),
+                                "parameters": dict(req_params),
                                 "reason": action_res.reason,
                             },
                         )

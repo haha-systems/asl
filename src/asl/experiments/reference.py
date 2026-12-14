@@ -214,6 +214,7 @@ def build_scripted_participant_backend(
     experiment_id: str,
     *,
     chunk_delay_s: float = 0.0,
+    native_structured_output: bool = False,
 ) -> ScriptedInferenceBackend:
     """Build a deterministic scripted participant backend for reference experiments."""
 
@@ -462,4 +463,5 @@ def build_scripted_participant_backend(
     return ScriptedInferenceBackend(
         respond,
         model_id=f"scripted-{experiment_id}",
+        native_structured_output=native_structured_output,
     )
