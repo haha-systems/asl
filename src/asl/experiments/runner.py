@@ -1,0 +1,1368 @@
+"""Model-independent experiment runner coordinating simulation, inference, and logs."""
+
+import asyncio
+import contextlib
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any
+from uuid import uuid4
+
+from asl.engine import (
+    Action,
+    Observation,
+    PropertyValue,
+    ScenarioDefinition,
+    ScheduledIntervention,
+    SimulationEngine,
+    StateChange,
+)
+from asl.events import (
+    EventSource,
+    EventVisibility,
+    ExperimentEvent,
+    ExperimentEventType,
+    ExperimentManifest,
+    ExperimentStore,
+    compute_manual_hash,
+    get_git_commit,
+    serialize_intervention,
+    utc_now_iso,
+)
+from asl.experiments.context import ContextManager, ContextTurn
+from asl.experiments.predictions import PredictionRecord, PredictionTracker
+from asl.experiments.protocol import (
+    BudgetUsage,
+    EvaluationConfig,
+    ExperimentPhase,
+    ExperimentProtocolConfig,
+    ExperimentStatus,
+    PausePolicy,
+)
+from asl.experiments.schemas import (
+    build_participant_system_instructions,
+    format_observation_prompt,
+    parse_participant_response,
+)
+from asl.inference import (
+    InferenceBackend,
+    InferenceCancelledError,
+    InferenceError,
+    InferenceMessage,
+    InferenceRequest,
+    InferenceResult,
+    SamplingConfig,
+)
+from asl.scenarios.human.manual import ManualRecord
+
+type EventListener = Callable[[ExperimentEvent], Awaitable[None]]
+
+
+def _snapshot_to_dict(engine: SimulationEngine) -> dict[str, Any]:
+    """Serialize ground-truth StateSnapshot for researcher-only event logs."""
+    inspector = engine.ground_truth_inspector()
+    state = inspector.state()
+    return {
+        "tick": state.tick,
+        "elapsed_time": state.elapsed_time,
+        "resources": dict(state.resources),
+        "components": {
+            cid: {
+                "component_id": comp.component_id,
+                "component_type": comp.component_type,
+                "operating_state": comp.operating_state,
+                "properties": dict(comp.properties),
+                "internal_state": dict(comp.internal_state),
+                "supported_actions": list(comp.supported_actions),
+            }
+            for cid, comp in state.components.items()
+        },
+        "connections": [
+            {
+                "source_id": conn.source_id,
+                "target_id": conn.target_id,
+                "connection_type": conn.connection_type,
+            }
+            for conn in state.connections
+        ],
+    }
+
+
+def _observation_to_dict(obs: Observation) -> dict[str, Any]:
+    """Serialize participant Observation for event payloads."""
+    return {
+        "observation_id": obs.observation_id,
+        "content_hash": obs.content_hash,
+        "tick": obs.tick,
+        "elapsed_time": obs.elapsed_time,
+        "resources": dict(obs.resources),
+        "components": {
+            key: {
+                "component_id": comp.component_id,
+                "component_type": comp.component_type,
+                "operating_state": comp.operating_state,
+                "properties": dict(comp.properties),
+                "supported_actions": list(comp.supported_actions),
+            }
+            for key, comp in obs.components.items()
+        },
+    }
+
+
+class ExperimentRunner:
+    """Coordinates simulation, inference, budgets, context, and event persistence."""
+
+    def __init__(
+        self,
+        *,
+        scenario: ScenarioDefinition,
+        backend: InferenceBackend,
+        store: ExperimentStore,
+        protocol: ExperimentProtocolConfig,
+        seed: int = 0,
+        model_id: str = "",
+        sampling: SamplingConfig | None = None,
+        initial_interventions: Sequence[ScheduledIntervention] = (),
+        manual_records: Sequence[ManualRecord] = (),
+        manual_version: str | None = None,
+        manual_hash: str | None = None,
+        backend_endpoint: str | None = None,
+        model_revision: str | None = None,
+        model_precision: str | None = None,
+        model_quantization: str | None = None,
+        reference_experiment_id: str | None = None,
+        run_id: str | None = None,
+        branch_id: str = "main",
+        parent_run_id: str | None = None,
+        parent_checkpoint_id: str | None = None,
+        event_listener: EventListener | None = None,
+        persist_initial_manifest: bool = True,
+    ) -> None:
+        """Initialize an experiment run without starting execution."""
+        self._scenario = scenario
+        self._backend = backend
+        self._store = store
+        self._protocol = protocol
+        self._seed = seed
+        self._model_id = model_id
+        self._sampling = sampling or SamplingConfig()
+        self._manual_records = tuple(manual_records)
+        self._manual_version = manual_version
+        self._manual_hash = (
+            manual_hash
+            if manual_hash is not None
+            else (compute_manual_hash() if self._manual_records else None)
+        )
+        self._run_id = run_id or str(uuid4())
+        self._branch_id = branch_id
+        self._event_listener = event_listener
+        self._initial_interventions = tuple(initial_interventions)
+
+        self._engine = SimulationEngine(
+            scenario,
+            seed=seed,
+            run_id=self._run_id,
+            branch_id=branch_id,
+        )
+        for intervention in self._initial_interventions:
+            self._engine.schedule_intervention(intervention)
+
+        self._participant = self._engine.participant_interface()
+        self._inspector = self._engine.ground_truth_inspector()
+
+        instructions = build_participant_system_instructions(
+            protocol,
+            self._manual_records,
+        )
+        self._context = ContextManager(protocol.context, instructions)
+        self._predictions = PredictionTracker()
+        self._budget = BudgetUsage()
+        self._status = ExperimentStatus.CREATED
+        self._seq = 0
+        self._started_monotonic: float | None = None
+        self._accumulated_seconds: float = 0.0
+        self._pending_observation: Observation | None = None
+        self._last_action_outcome: str | None = None
+        self._prev_operating_states: dict[str, str] = {
+            cid: comp.operating_state
+            for cid, comp in self._inspector.state().components.items()
+        }
+        self._intervention_counter = 0
+
+        self._run_task: asyncio.Task[None] | None = None
+        self._pause_requested = False
+        self._stop_requested = False
+        self._cancel_event: asyncio.Event | None = None
+        self._cycle_lock = asyncio.Lock()
+
+        first_int_tick = (
+            min(item.tick for item in self._initial_interventions)
+            if self._initial_interventions
+            else None
+        )
+        self._first_intervention_tick: int | None = first_int_tick
+
+        self._manifest = ExperimentManifest(
+            run_id=self._run_id,
+            branch_id=self._branch_id,
+            protocol_id=protocol.protocol_id,
+            protocol_version=protocol.protocol_version,
+            scenario_id=scenario.scenario_id,
+            scenario_version=scenario.scenario_version,
+            scenario_compatibility_id=scenario.compatibility_id,
+            asl_git_commit=get_git_commit(),
+            simulation_seed=seed,
+            inference_seed=(
+                self._sampling.seed if backend.capabilities().inference_seed else None
+            ),
+            model_id=model_id or None,
+            model_revision=model_revision,
+            backend_name=backend.backend_name,
+            backend_version=backend.backend_version,
+            backend_endpoint=backend_endpoint,
+            model_precision=model_precision,
+            model_quantization=model_quantization,
+            sampling={
+                "temperature": self._sampling.temperature,
+                "top_p": self._sampling.top_p,
+                "max_tokens": self._sampling.max_tokens,
+                "seed": self._sampling.seed,
+                "stop": list(self._sampling.stop),
+            },
+            context_policy=protocol.context.model_dump(),
+            participant_instructions=instructions,
+            operating_manual_version=self._manual_version,
+            operating_manual_hash=self._manual_hash,
+            scheduled_interventions=[
+                serialize_intervention(item) for item in self._initial_interventions
+            ],
+            budgets=protocol.budget.model_dump(),
+            evaluation_config=protocol.evaluation.model_dump(),
+            completion_status=self._status.value,
+            parent_run_id=parent_run_id,
+            parent_checkpoint_id=parent_checkpoint_id,
+            reference_experiment_id=reference_experiment_id,
+        )
+
+        if persist_initial_manifest:
+            self._store.create_experiment(self._manifest)
+            self._emit_sync(
+                event_type=ExperimentEventType.EXPERIMENT_CREATED,
+                source=EventSource.RUNNER,
+                visibility=EventVisibility.SYSTEM,
+                tick=0,
+                payload={
+                    "scenario_id": scenario.scenario_id,
+                    "scenario_version": scenario.scenario_version,
+                    "seed": seed,
+                    "reference_experiment_id": reference_experiment_id,
+                },
+            )
+            self._emit_sync(
+                event_type=ExperimentEventType.SIMULATION_STATE_UPDATED,
+                source=EventSource.ENGINE,
+                visibility=EventVisibility.RESEARCHER,
+                tick=0,
+                payload=_snapshot_to_dict(self._engine),
+            )
+            initial_pure = self._engine.observe()
+            self._emit_sync(
+                event_type=ExperimentEventType.OBSERVATION_CREATED,
+                source=EventSource.ENGINE,
+                visibility=EventVisibility.PARTICIPANT,
+                tick=0,
+                payload={"observation": _observation_to_dict(initial_pure)},
+            )
+
+    @property
+    def run_id(self) -> str:
+        """Return durable UUID4 run identifier."""
+        return self._run_id
+
+    @property
+    def branch_id(self) -> str:
+        """Return active branch identifier."""
+        return self._branch_id
+
+    @property
+    def status(self) -> ExperimentStatus:
+        """Return current experiment lifecycle status."""
+        return self._status
+
+    @property
+    def manifest(self) -> ExperimentManifest:
+        """Return current experiment manifest."""
+        return self._manifest
+
+    @property
+    def budget_usage(self) -> BudgetUsage:
+        """Return tracked budget usage."""
+        return self._budget
+
+    @property
+    def protocol(self) -> ExperimentProtocolConfig:
+        """Return experiment protocol configuration."""
+        return self._protocol
+
+    @property
+    def context_manager(self) -> ContextManager:
+        """Return participant context manager."""
+        return self._context
+
+    @property
+    def prediction_tracker(self) -> PredictionTracker:
+        """Return prediction tracker."""
+        return self._predictions
+
+    def set_event_listener(self, listener: EventListener | None) -> None:
+        """Attach or replace the async live event listener."""
+        self._event_listener = listener
+
+    def snapshot_summary(self) -> dict[str, Any]:
+        """Return current status, tick, state snapshot, predictions, and budgets."""
+        state = self._inspector.state()
+        return {
+            "manifest": self._manifest.model_dump(),
+            "status": self._status.value,
+            "tick": state.tick,
+            "elapsed_time": state.elapsed_time,
+            "budget_usage": self._budget.model_dump(),
+            "spacecraft_state": _snapshot_to_dict(self._engine),
+            "observation": _observation_to_dict(self._engine.observe()),
+            "predictions_summary": self._predictions.summary(
+                first_intervention_tick=self._first_intervention_tick
+            ),
+            "predictions": [rec.model_dump() for rec in self._predictions.records],
+            "scheduled_interventions": [
+                serialize_intervention(item)
+                for item in self._inspector.scheduled_interventions()
+            ],
+            "checkpoints": list(self._store.list_checkpoints(self._run_id)),
+        }
+
+    def _next_seq(self) -> int:
+        """Allocate next monotonic sequence number."""
+        seq = self._seq
+        self._seq += 1
+        return seq
+
+    def _emit_sync(
+        self,
+        *,
+        event_type: ExperimentEventType,
+        source: EventSource,
+        visibility: EventVisibility,
+        tick: int | None,
+        payload: dict[str, Any],
+        correlation_id: str | None = None,
+        causation_id: str | None = None,
+        component_id: str | None = None,
+    ) -> ExperimentEvent:
+        """Persist an ExperimentEvent synchronously without awaiting listeners."""
+        event = ExperimentEvent(
+            run_id=self._run_id,
+            branch_id=self._branch_id,
+            sequence_number=self._next_seq(),
+            tick=tick,
+            event_type=event_type,
+            source=source,
+            visibility=visibility,
+            correlation_id=correlation_id,
+            causation_id=causation_id,
+            component_id=component_id,
+            payload=payload,
+        )
+        self._store.append_event(event)
+        return event
+
+    async def _emit(
+        self,
+        *,
+        event_type: ExperimentEventType,
+        source: EventSource,
+        visibility: EventVisibility,
+        tick: int | None,
+        payload: dict[str, Any],
+        correlation_id: str | None = None,
+        causation_id: str | None = None,
+        component_id: str | None = None,
+    ) -> ExperimentEvent:
+        """Persist an ExperimentEvent and notify live async listener."""
+        event = self._emit_sync(
+            event_type=event_type,
+            source=source,
+            visibility=visibility,
+            tick=tick,
+            payload=payload,
+            correlation_id=correlation_id,
+            causation_id=causation_id,
+            component_id=component_id,
+        )
+        if self._event_listener is not None:
+            await self._event_listener(event)
+        return event
+
+    def _update_status(self, new_status: ExperimentStatus) -> None:
+        """Update status and persist manifest completion metadata."""
+        self._status = new_status
+        self._manifest.completion_status = new_status.value
+        if new_status in (
+            ExperimentStatus.COMPLETED,
+            ExperimentStatus.STOPPED,
+            ExperimentStatus.BUDGET_EXHAUSTED,
+            ExperimentStatus.FAILED,
+        ):
+            self._manifest.completed_at_utc = utc_now_iso()
+        self._store.update_manifest(self._manifest)
+
+    def _elapsed_execution_seconds(self) -> float:
+        """Return accumulated active execution seconds."""
+        if self._started_monotonic is None:
+            return self._accumulated_seconds
+        return self._accumulated_seconds + (time.monotonic() - self._started_monotonic)
+
+    def _check_budget_limit(self, *, check_inference: bool = False) -> str | None:
+        """Return budget limit name if any configured budget is exhausted."""
+        b = self._protocol.budget
+        if b.max_ticks is not None and self._budget.ticks >= b.max_ticks:
+            return "max_ticks"
+        if (
+            check_inference
+            and b.max_inference_requests is not None
+            and self._budget.inference_requests >= b.max_inference_requests
+        ):
+            return "max_inference_requests"
+        if (
+            check_inference
+            and b.max_input_tokens is not None
+            and self._budget.input_tokens >= b.max_input_tokens
+        ):
+            return "max_input_tokens"
+        if (
+            check_inference
+            and b.max_output_tokens is not None
+            and self._budget.output_tokens >= b.max_output_tokens
+        ):
+            return "max_output_tokens"
+        if (
+            b.max_execution_seconds is not None
+            and self._elapsed_execution_seconds() >= b.max_execution_seconds
+        ):
+            return "max_execution_seconds"
+        return None
+
+    async def _finish_budget_exhausted(self, limit_name: str, tick: int) -> None:
+        """Transition run into terminal BUDGET_EXHAUSTED state."""
+        self._predictions.finalize_unresolved()
+        self._update_status(ExperimentStatus.BUDGET_EXHAUSTED)
+        await self._emit(
+            event_type=ExperimentEventType.EXPERIMENT_BUDGET_EXHAUSTED,
+            source=EventSource.RUNNER,
+            visibility=EventVisibility.SYSTEM,
+            tick=tick,
+            payload={
+                "limit_name": limit_name,
+                "budget_usage": self._budget.model_dump(),
+            },
+        )
+
+    async def run_cycle(self) -> ExperimentStatus:
+        """Execute one full cognitive and simulation step cycle."""
+        async with self._cycle_lock:
+            current_tick = self._inspector.state().tick
+            exhausted = self._check_budget_limit(check_inference=True)
+            if exhausted is not None:
+                await self._finish_budget_exhausted(exhausted, current_tick)
+                return self._status
+
+            cycle_corr = f"cycle-{current_tick}-{uuid4().hex[:8]}"
+            if self._pending_observation is None:
+                obs = self._participant.observe()
+                self._pending_observation = obs
+                obs_event = await self._emit(
+                    event_type=ExperimentEventType.OBSERVATION_DELIVERED,
+                    source=EventSource.ENGINE,
+                    visibility=EventVisibility.PARTICIPANT,
+                    tick=obs.tick,
+                    correlation_id=cycle_corr,
+                    payload={"observation": _observation_to_dict(obs)},
+                )
+            else:
+                obs = self._pending_observation
+                obs_event = None
+
+            user_prompt = format_observation_prompt(
+                obs,
+                evaluation_targets=self._protocol.evaluation.targets,
+                last_action_outcome=self._last_action_outcome,
+            )
+
+            retry_feedback: str | None = None
+            parsed_response = None
+            final_result: InferenceResult | None = None
+            final_messages: tuple[InferenceMessage, ...] = ()
+            final_user_prompt = user_prompt
+            max_attempts = self._protocol.retry_policy.max_retries + 1
+
+            for attempt in range(max_attempts):
+                if attempt > 0:
+                    pre_retry_limit = self._check_budget_limit(check_inference=True)
+                    if pre_retry_limit is not None:
+                        await self._finish_budget_exhausted(
+                            pre_retry_limit,
+                            obs.tick,
+                        )
+                        return self._status
+                    final_user_prompt = format_observation_prompt(
+                        obs,
+                        evaluation_targets=self._protocol.evaluation.targets,
+                        last_action_outcome=self._last_action_outcome,
+                        retry_feedback=retry_feedback,
+                    )
+
+                ctx_build = self._context.build_messages(final_user_prompt)
+                max_ctx_chars = self._protocol.budget.max_context_chars
+                if ctx_build.budget_exceeded or (
+                    max_ctx_chars is not None and ctx_build.total_chars > max_ctx_chars
+                ):
+                    await self._finish_budget_exhausted("max_context_chars", obs.tick)
+                    return self._status
+
+                final_messages = ctx_build.messages
+                request_id = f"inf-{obs.tick}-{attempt}-{uuid4().hex[:8]}"
+                request = InferenceRequest(
+                    request_id=request_id,
+                    model_id=self._model_id,
+                    messages=final_messages,
+                    sampling=self._sampling,
+                )
+                req_event = await self._emit(
+                    event_type=ExperimentEventType.INFERENCE_REQUESTED,
+                    source=EventSource.RUNNER,
+                    visibility=EventVisibility.RESEARCHER,
+                    tick=obs.tick,
+                    correlation_id=cycle_corr,
+                    causation_id=obs_event.event_id if obs_event else None,
+                    payload={
+                        "request_id": request_id,
+                        "attempt": attempt,
+                        "model_id": request.model_id,
+                        "dropped_turns": ctx_build.dropped_turns,
+                        "context_chars": ctx_build.total_chars,
+                        "messages": [
+                            {"role": msg.role, "content": msg.content}
+                            for msg in final_messages
+                        ],
+                    },
+                )
+
+                self._cancel_event = asyncio.Event()
+                try:
+                    stream_result: InferenceResult | None = None
+                    async for chunk, res in self._backend.generate_stream(
+                        request,
+                        cancel_event=self._cancel_event,
+                    ):
+                        if chunk.delta_text or chunk.delta_reasoning:
+                            await self._emit(
+                                event_type=ExperimentEventType.INFERENCE_CHUNK,
+                                source=EventSource.INFERENCE,
+                                visibility=EventVisibility.RESEARCHER,
+                                tick=obs.tick,
+                                correlation_id=cycle_corr,
+                                causation_id=req_event.event_id,
+                                payload={
+                                    "request_id": request_id,
+                                    "chunk_index": chunk.chunk_index,
+                                    "delta_text": chunk.delta_text,
+                                    "delta_reasoning": chunk.delta_reasoning,
+                                },
+                            )
+                        if res is not None:
+                            stream_result = res
+                    if stream_result is None:
+                        raise InferenceError("Stream finished without final result.")
+                    final_result = stream_result
+                except InferenceCancelledError:
+                    self._cancel_event = None
+                    self._update_status(ExperimentStatus.PAUSED)
+                    await self._emit(
+                        event_type=ExperimentEventType.EXPERIMENT_PAUSED,
+                        source=EventSource.RUNNER,
+                        visibility=EventVisibility.SYSTEM,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        causation_id=req_event.event_id,
+                        payload={
+                            "reason": "inference_cancelled",
+                            "request_id": request_id,
+                        },
+                    )
+                    return self._status
+                except InferenceError as exc:
+                    self._cancel_event = None
+                    self._budget.inference_requests += 1
+                    await self._emit(
+                        event_type=ExperimentEventType.INFERENCE_FAILED,
+                        source=EventSource.INFERENCE,
+                        visibility=EventVisibility.RESEARCHER,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        causation_id=req_event.event_id,
+                        payload={
+                            "request_id": request_id,
+                            "attempt": attempt,
+                            "error": str(exc),
+                        },
+                    )
+                    retry_feedback = f"Inference error: {exc}"
+                    if attempt + 1 >= max_attempts:
+                        self._predictions.finalize_unresolved()
+                        self._update_status(ExperimentStatus.FAILED)
+                        await self._emit(
+                            event_type=ExperimentEventType.EXPERIMENT_FAILED,
+                            source=EventSource.RUNNER,
+                            visibility=EventVisibility.SYSTEM,
+                            tick=obs.tick,
+                            correlation_id=cycle_corr,
+                            payload={"error": str(exc)},
+                        )
+                        return self._status
+                    continue
+                finally:
+                    self._cancel_event = None
+
+                self._budget.inference_requests += 1
+                if final_result.usage.input_tokens is not None:
+                    self._budget.input_tokens += final_result.usage.input_tokens
+                if final_result.usage.output_tokens is not None:
+                    self._budget.output_tokens += final_result.usage.output_tokens
+                self._budget.last_context_chars = ctx_build.total_chars
+                self._budget.execution_seconds = self._elapsed_execution_seconds()
+
+                inf_event = await self._emit(
+                    event_type=ExperimentEventType.INFERENCE_COMPLETED,
+                    source=EventSource.INFERENCE,
+                    visibility=EventVisibility.RESEARCHER,
+                    tick=obs.tick,
+                    correlation_id=cycle_corr,
+                    causation_id=req_event.event_id,
+                    payload={
+                        "request_id": request_id,
+                        "model_id": final_result.model_id,
+                        "raw_text": final_result.raw_text,
+                        "reasoning_text": final_result.reasoning_text,
+                        "finish_reason": final_result.finish_reason,
+                        "usage": {
+                            "input_tokens": final_result.usage.input_tokens,
+                            "output_tokens": final_result.usage.output_tokens,
+                            "total_tokens": final_result.usage.total_tokens,
+                            "source": final_result.usage.source,
+                        },
+                        "metrics": {
+                            "time_to_first_token_ms": (
+                                final_result.metrics.time_to_first_token_ms
+                            ),
+                            "total_latency_ms": final_result.metrics.total_latency_ms,
+                            "tokens_per_second": final_result.metrics.tokens_per_second,
+                            "measurement_source": (
+                                final_result.metrics.measurement_source
+                            ),
+                        },
+                    },
+                )
+                await self._emit(
+                    event_type=ExperimentEventType.BUDGET_CONSUMED,
+                    source=EventSource.RUNNER,
+                    visibility=EventVisibility.SYSTEM,
+                    tick=obs.tick,
+                    correlation_id=cycle_corr,
+                    causation_id=inf_event.event_id,
+                    payload=self._budget.model_dump(),
+                )
+
+                parsed, parse_error = parse_participant_response(final_result.raw_text)
+                if parsed is None:
+                    await self._emit(
+                        event_type=ExperimentEventType.PARTICIPANT_PARSE_FAILED,
+                        source=EventSource.RUNNER,
+                        visibility=EventVisibility.RESEARCHER,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        causation_id=inf_event.event_id,
+                        payload={
+                            "request_id": request_id,
+                            "attempt": attempt,
+                            "error": parse_error,
+                            "raw_text": final_result.raw_text,
+                        },
+                    )
+                    retry_feedback = parse_error
+                    continue
+                parsed_response = parsed
+                break
+
+            action_outcome_str: str | None = None
+            if parsed_response is not None:
+                if self._protocol.enable_hypothesis and parsed_response.hypotheses:
+                    await self._emit(
+                        event_type=ExperimentEventType.PARTICIPANT_HYPOTHESIS,
+                        source=EventSource.PARTICIPANT,
+                        visibility=EventVisibility.PARTICIPANT,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        payload={
+                            "observation_id": obs.observation_id,
+                            "hypotheses": parsed_response.hypotheses,
+                        },
+                    )
+
+                if parsed_response.belief_revisions:
+                    await self._emit(
+                        event_type=ExperimentEventType.PARTICIPANT_BELIEF_REVISION,
+                        source=EventSource.PARTICIPANT,
+                        visibility=EventVisibility.PARTICIPANT,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        payload={
+                            "observation_id": obs.observation_id,
+                            "belief_revisions": parsed_response.belief_revisions,
+                        },
+                    )
+
+                action_summary = (
+                    f"{parsed_response.requested_action.component_id}."
+                    f"{parsed_response.requested_action.action_name}"
+                    if parsed_response.requested_action is not None
+                    else ("abstain" if parsed_response.abstain else "none")
+                )
+
+                if self._protocol.enable_prediction:
+                    for pred_spec in parsed_response.predictions:
+                        rec = self._predictions.record_prediction(
+                            observation=obs,
+                            spec=pred_spec,
+                            action_summary=action_summary,
+                        )
+                        await self._emit(
+                            event_type=ExperimentEventType.PARTICIPANT_PREDICTION,
+                            source=EventSource.PARTICIPANT,
+                            visibility=EventVisibility.PARTICIPANT,
+                            tick=obs.tick,
+                            correlation_id=cycle_corr,
+                            component_id=pred_spec.component_id,
+                            payload={"prediction": rec.model_dump()},
+                        )
+
+                await self._emit(
+                    event_type=ExperimentEventType.PARTICIPANT_DECISION,
+                    source=EventSource.PARTICIPANT,
+                    visibility=EventVisibility.PARTICIPANT,
+                    tick=obs.tick,
+                    correlation_id=cycle_corr,
+                    component_id=(
+                        parsed_response.requested_action.component_id
+                        if parsed_response.requested_action is not None
+                        else None
+                    ),
+                    payload={
+                        "observation_id": obs.observation_id,
+                        "observations_acknowledged": (
+                            parsed_response.observations_acknowledged
+                        ),
+                        "reported_rationale": parsed_response.reported_rationale,
+                        "reported_rationale_note": (
+                            "Generated explanation; not a verified description of "
+                            "internal neural computation."
+                        ),
+                        "uncertainty": parsed_response.uncertainty,
+                        "abstain": parsed_response.abstain,
+                        "requested_action": (
+                            parsed_response.requested_action.model_dump()
+                            if parsed_response.requested_action is not None
+                            else None
+                        ),
+                    },
+                )
+
+                if (
+                    self._protocol.enable_action
+                    and parsed_response.requested_action is not None
+                ):
+                    max_act = self._protocol.budget.max_actions
+                    if max_act is not None and self._budget.actions >= max_act:
+                        await self._finish_budget_exhausted("max_actions", obs.tick)
+                        return self._status
+
+                    req_act = parsed_response.requested_action
+                    engine_action = Action(
+                        component_id=req_act.component_id,
+                        action_name=req_act.action_name,
+                        parameters=req_act.parameters,
+                    )
+                    action_res = self._participant.act(engine_action)
+                    await self._emit(
+                        event_type=ExperimentEventType.ACTION_VALIDATED,
+                        source=EventSource.ENGINE,
+                        visibility=EventVisibility.PARTICIPANT,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        component_id=req_act.component_id,
+                        payload={
+                            "component_id": req_act.component_id,
+                            "action_name": req_act.action_name,
+                            "parameters": dict(req_act.parameters),
+                            "accepted": action_res.accepted,
+                            "reason": action_res.reason,
+                        },
+                    )
+                    if action_res.accepted:
+                        self._budget.actions += 1
+                        action_outcome_str = (
+                            f"Action {req_act.component_id}.{req_act.action_name} "
+                            "accepted."
+                        )
+                        await self._emit(
+                            event_type=ExperimentEventType.ACTION_EXECUTED,
+                            source=EventSource.ENGINE,
+                            visibility=EventVisibility.PARTICIPANT,
+                            tick=obs.tick,
+                            correlation_id=cycle_corr,
+                            component_id=req_act.component_id,
+                            payload={
+                                "component_id": req_act.component_id,
+                                "action_name": req_act.action_name,
+                                "parameters": dict(req_act.parameters),
+                            },
+                        )
+                    else:
+                        action_outcome_str = (
+                            f"Action {req_act.component_id}.{req_act.action_name} "
+                            f"rejected: {action_res.reason}"
+                        )
+                        await self._emit(
+                            event_type=ExperimentEventType.ACTION_REJECTED,
+                            source=EventSource.ENGINE,
+                            visibility=EventVisibility.PARTICIPANT,
+                            tick=obs.tick,
+                            correlation_id=cycle_corr,
+                            component_id=req_act.component_id,
+                            payload={
+                                "component_id": req_act.component_id,
+                                "action_name": req_act.action_name,
+                                "parameters": dict(req_act.parameters),
+                                "reason": action_res.reason,
+                            },
+                        )
+                else:
+                    action_outcome_str = "No action requested."
+
+                if final_result is not None:
+                    disable_writes = (
+                        self._protocol.evaluation.phase is ExperimentPhase.EVALUATION
+                        or self._protocol.evaluation.disable_context_writes
+                    )
+                    self._context.record_turn(
+                        tick=obs.tick,
+                        user_content=final_user_prompt,
+                        assistant_content=final_result.raw_text,
+                        disable_writes=disable_writes,
+                    )
+            else:
+                action_outcome_str = "Participant response invalid; no action taken."
+
+            self._last_action_outcome = action_outcome_str
+
+            # Advance simulation by one tick.
+            next_obs = self._participant.step()
+            self._pending_observation = next_obs
+            self._budget.ticks += 1
+            self._budget.execution_seconds = self._elapsed_execution_seconds()
+
+            await self._emit(
+                event_type=ExperimentEventType.OBSERVATION_CREATED,
+                source=EventSource.ENGINE,
+                visibility=EventVisibility.PARTICIPANT,
+                tick=next_obs.tick,
+                correlation_id=cycle_corr,
+                payload={"observation": _observation_to_dict(next_obs)},
+            )
+            await self._emit(
+                event_type=ExperimentEventType.OBSERVATION_DELIVERED,
+                source=EventSource.ENGINE,
+                visibility=EventVisibility.PARTICIPANT,
+                tick=next_obs.tick,
+                correlation_id=cycle_corr,
+                payload={"observation": _observation_to_dict(next_obs)},
+            )
+            await self._emit(
+                event_type=ExperimentEventType.SIMULATION_STATE_UPDATED,
+                source=EventSource.ENGINE,
+                visibility=EventVisibility.RESEARCHER,
+                tick=next_obs.tick,
+                correlation_id=cycle_corr,
+                payload=_snapshot_to_dict(self._engine),
+            )
+            await self._emit_equipment_transitions(next_obs.tick, cycle_corr)
+
+            for evaluated in self._predictions.evaluate_due(next_obs):
+                await self._emit(
+                    event_type=ExperimentEventType.PREDICTION_EVALUATED,
+                    source=EventSource.EVALUATOR,
+                    visibility=EventVisibility.RESEARCHER,
+                    tick=next_obs.tick,
+                    correlation_id=cycle_corr,
+                    component_id=evaluated.spec.component_id,
+                    payload={"prediction": evaluated.model_dump()},
+                )
+
+            await self._emit(
+                event_type=ExperimentEventType.BUDGET_CONSUMED,
+                source=EventSource.RUNNER,
+                visibility=EventVisibility.SYSTEM,
+                tick=next_obs.tick,
+                correlation_id=cycle_corr,
+                payload=self._budget.model_dump(),
+            )
+
+            # Check terminal tick or token/time budgets.
+            b = self._protocol.budget
+            if b.max_ticks is not None and self._budget.ticks >= b.max_ticks:
+                self._predictions.finalize_unresolved()
+                self._update_status(ExperimentStatus.COMPLETED)
+                await self._emit(
+                    event_type=ExperimentEventType.EXPERIMENT_COMPLETED,
+                    source=EventSource.RUNNER,
+                    visibility=EventVisibility.SYSTEM,
+                    tick=next_obs.tick,
+                    correlation_id=cycle_corr,
+                    payload={
+                        "ticks": self._budget.ticks,
+                        "predictions_summary": self._predictions.summary(
+                            first_intervention_tick=self._first_intervention_tick
+                        ),
+                    },
+                )
+            else:
+                post_limit = self._check_budget_limit(check_inference=True)
+                if post_limit is not None:
+                    await self._finish_budget_exhausted(post_limit, next_obs.tick)
+
+            return self._status
+
+    async def _emit_equipment_transitions(
+        self,
+        tick: int,
+        correlation_id: str,
+    ) -> None:
+        """Emit failure or recovery events when component operating states change."""
+        state = self._inspector.state()
+        failure_states = {"faulted", "brownout", "critical", "depleted"}
+        healthy_states = {"online", "nominal", "standby"}
+        for cid, comp in state.components.items():
+            prev = self._prev_operating_states.get(cid)
+            curr = comp.operating_state
+            if prev != curr:
+                if curr in failure_states and prev not in failure_states:
+                    await self._emit(
+                        event_type=ExperimentEventType.EQUIPMENT_FAILURE,
+                        source=EventSource.ENGINE,
+                        visibility=EventVisibility.RESEARCHER,
+                        tick=tick,
+                        correlation_id=correlation_id,
+                        component_id=cid,
+                        payload={
+                            "component_id": cid,
+                            "previous_state": prev,
+                            "operating_state": curr,
+                            "fault_code": comp.internal_state.get("fault_code"),
+                        },
+                    )
+                elif curr in healthy_states and prev in failure_states:
+                    await self._emit(
+                        event_type=ExperimentEventType.EQUIPMENT_RECOVERY,
+                        source=EventSource.ENGINE,
+                        visibility=EventVisibility.RESEARCHER,
+                        tick=tick,
+                        correlation_id=correlation_id,
+                        component_id=cid,
+                        payload={
+                            "component_id": cid,
+                            "previous_state": prev,
+                            "operating_state": curr,
+                        },
+                    )
+            self._prev_operating_states[cid] = curr
+
+    async def _run_loop(self) -> None:
+        """Background execution loop honoring pause, stop, and tick delay."""
+        self._started_monotonic = time.monotonic()
+        try:
+            while not self._stop_requested and not self._pause_requested:
+                if self._status in (
+                    ExperimentStatus.COMPLETED,
+                    ExperimentStatus.STOPPED,
+                    ExperimentStatus.BUDGET_EXHAUSTED,
+                    ExperimentStatus.FAILED,
+                ):
+                    break
+                status = await self.run_cycle()
+                if status is not ExperimentStatus.RUNNING:
+                    break
+                if self._protocol.tick_delay_s > 0.0 and not (
+                    self._pause_requested or self._stop_requested
+                ):
+                    await asyncio.sleep(self._protocol.tick_delay_s)
+        finally:
+            if self._started_monotonic is not None:
+                self._accumulated_seconds += time.monotonic() - self._started_monotonic
+                self._started_monotonic = None
+            if (
+                self._pause_requested
+                and not self._stop_requested
+                and self._status is ExperimentStatus.RUNNING
+            ):
+                self._update_status(ExperimentStatus.PAUSED)
+                await self._emit(
+                    event_type=ExperimentEventType.EXPERIMENT_PAUSED,
+                    source=EventSource.RUNNER,
+                    visibility=EventVisibility.SYSTEM,
+                    tick=self._inspector.state().tick,
+                    payload={"reason": "researcher_pause"},
+                )
+
+    async def start(self) -> None:
+        """Start asynchronous experiment execution."""
+        if self._run_task is not None and not self._run_task.done():
+            return
+        self._pause_requested = False
+        self._stop_requested = False
+        self._update_status(ExperimentStatus.RUNNING)
+        await self._emit(
+            event_type=ExperimentEventType.EXPERIMENT_STARTED,
+            source=EventSource.RUNNER,
+            visibility=EventVisibility.SYSTEM,
+            tick=self._inspector.state().tick,
+            payload={},
+        )
+        self._run_task = asyncio.create_task(self._run_loop())
+
+    async def pause(self) -> None:
+        """Pause simulation advancement according to configured PausePolicy."""
+        if self._status is not ExperimentStatus.RUNNING:
+            return
+        self._pause_requested = True
+        if (
+            self._protocol.pause_policy is PausePolicy.CANCEL_CURRENT_INFERENCE
+            and self._cancel_event is not None
+        ):
+            self._cancel_event.set()
+        if self._run_task is not None:
+            await self._run_task
+
+    async def resume(self) -> None:
+        """Resume a paused experiment."""
+        if self._status is not ExperimentStatus.PAUSED:
+            return
+        self._pause_requested = False
+        self._stop_requested = False
+        self._update_status(ExperimentStatus.RUNNING)
+        await self._emit(
+            event_type=ExperimentEventType.EXPERIMENT_RESUMED,
+            source=EventSource.RUNNER,
+            visibility=EventVisibility.SYSTEM,
+            tick=self._inspector.state().tick,
+            payload={},
+        )
+        self._run_task = asyncio.create_task(self._run_loop())
+
+    async def step_once(self) -> ExperimentStatus:
+        """Run one single cognitive cycle and pause if not terminal."""
+        if self._run_task is not None and not self._run_task.done():
+            await self.pause()
+        if self._status in (
+            ExperimentStatus.COMPLETED,
+            ExperimentStatus.STOPPED,
+            ExperimentStatus.BUDGET_EXHAUSTED,
+            ExperimentStatus.FAILED,
+        ):
+            return self._status
+        self._pause_requested = False
+        self._stop_requested = False
+        self._started_monotonic = time.monotonic()
+        self._update_status(ExperimentStatus.RUNNING)
+        try:
+            status = await self.run_cycle()
+        finally:
+            if self._started_monotonic is not None:
+                self._accumulated_seconds += time.monotonic() - self._started_monotonic
+                self._started_monotonic = None
+        if status is ExperimentStatus.RUNNING:
+            self._update_status(ExperimentStatus.PAUSED)
+            await self._emit(
+                event_type=ExperimentEventType.EXPERIMENT_PAUSED,
+                source=EventSource.RUNNER,
+                visibility=EventVisibility.SYSTEM,
+                tick=self._inspector.state().tick,
+                payload={"reason": "single_step"},
+            )
+        return self._status
+
+    async def stop(self) -> None:
+        """Stop execution cleanly and finalize unresolved predictions."""
+        self._stop_requested = True
+        self._pause_requested = True
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        if self._run_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._run_task
+        self._predictions.finalize_unresolved()
+        self._update_status(ExperimentStatus.STOPPED)
+        await self._emit(
+            event_type=ExperimentEventType.EXPERIMENT_STOPPED,
+            source=EventSource.RUNNER,
+            visibility=EventVisibility.SYSTEM,
+            tick=self._inspector.state().tick,
+            payload={
+                "predictions_summary": self._predictions.summary(
+                    first_intervention_tick=self._first_intervention_tick
+                ),
+            },
+        )
+
+    async def reset(self, seed: int | None = None) -> None:
+        """Reset simulation, invalidate pending predictions, and clear context."""
+        if self._run_task is not None and not self._run_task.done():
+            await self.stop()
+        next_seed = self._seed if seed is None else seed
+        self._seed = next_seed
+        self._engine.reset(next_seed, run_id=str(uuid4()), branch_id=self._branch_id)
+        self._run_id = self._engine.run_id
+        self._manifest = self._manifest.model_copy(
+            update={
+                "run_id": self._run_id,
+                "simulation_seed": next_seed,
+                "started_at_utc": utc_now_iso(),
+                "completed_at_utc": None,
+                "completion_status": ExperimentStatus.CREATED.value,
+            }
+        )
+        self._seq = 0
+        self._store.create_experiment(self._manifest)
+        self._context.clear()
+        self._predictions = PredictionTracker()
+        self._budget = BudgetUsage()
+        self._accumulated_seconds = 0.0
+        self._pending_observation = None
+        self._last_action_outcome = None
+        self._prev_operating_states = {
+            cid: comp.operating_state
+            for cid, comp in self._inspector.state().components.items()
+        }
+        self._status = ExperimentStatus.CREATED
+        await self._emit(
+            event_type=ExperimentEventType.EXPERIMENT_CREATED,
+            source=EventSource.RUNNER,
+            visibility=EventVisibility.SYSTEM,
+            tick=0,
+            payload={"reset_from_seed": next_seed},
+        )
+        await self._emit(
+            event_type=ExperimentEventType.SIMULATION_STATE_UPDATED,
+            source=EventSource.ENGINE,
+            visibility=EventVisibility.RESEARCHER,
+            tick=0,
+            payload=_snapshot_to_dict(self._engine),
+        )
+
+    async def schedule_intervention(
+        self,
+        intervention: ScheduledIntervention,
+    ) -> None:
+        """Schedule a future researcher intervention and record the event."""
+        self._engine.schedule_intervention(intervention)
+        if (
+            self._first_intervention_tick is None
+            or intervention.tick < self._first_intervention_tick
+        ):
+            self._first_intervention_tick = intervention.tick
+        self._manifest.scheduled_interventions.append(
+            serialize_intervention(intervention)
+        )
+        self._store.update_manifest(self._manifest)
+        await self._emit(
+            event_type=ExperimentEventType.RESEARCHER_INTERVENTION,
+            source=EventSource.RESEARCHER,
+            visibility=EventVisibility.RESEARCHER,
+            tick=self._inspector.state().tick,
+            payload={
+                "mode": "scheduled",
+                "intervention": serialize_intervention(intervention),
+            },
+        )
+
+    async def apply_manual_intervention(
+        self,
+        changes: Sequence[StateChange],
+        *,
+        label: str = "manual_intervention",
+        metadata: Mapping[str, PropertyValue] | None = None,
+    ) -> ScheduledIntervention:
+        """Schedule a manual researcher intervention for the immediate next tick."""
+        self._intervention_counter += 1
+        next_tick = self._inspector.state().tick + 1
+        intervention = ScheduledIntervention(
+            intervention_id=f"manual-{self._intervention_counter}-{uuid4().hex[:6]}",
+            tick=next_tick,
+            priority=0,
+            changes=tuple(changes),
+            metadata={"label": label, **(dict(metadata) if metadata else {})},
+        )
+        self._engine.schedule_intervention(intervention)
+        if (
+            self._first_intervention_tick is None
+            or next_tick < self._first_intervention_tick
+        ):
+            self._first_intervention_tick = next_tick
+        self._manifest.scheduled_interventions.append(
+            serialize_intervention(intervention)
+        )
+        self._store.update_manifest(self._manifest)
+        await self._emit(
+            event_type=ExperimentEventType.RESEARCHER_INTERVENTION,
+            source=EventSource.RESEARCHER,
+            visibility=EventVisibility.RESEARCHER,
+            tick=self._inspector.state().tick,
+            payload={
+                "mode": "manual",
+                "intervention": serialize_intervention(intervention),
+            },
+        )
+        return intervention
+
+    async def create_checkpoint(self, label: str = "") -> dict[str, Any]:
+        """Persist a SimulationCheckpoint and isolated runner state."""
+        cp = self._inspector.checkpoint()
+        checkpoint_id = str(uuid4())
+        runner_state: dict[str, Any] = {
+            "status": self._status.value,
+            "budget": self._budget.model_dump(),
+            "accumulated_seconds": self._accumulated_seconds,
+            "context_turns": [turn.model_dump() for turn in self._context.turns],
+            "predictions": [rec.model_dump() for rec in self._predictions.records],
+            "last_action_outcome": self._last_action_outcome,
+            "prev_operating_states": self._prev_operating_states,
+            "pending_observation_id": (
+                self._pending_observation.observation_id
+                if self._pending_observation is not None
+                else None
+            ),
+            "first_intervention_tick": self._first_intervention_tick,
+        }
+        meta = self._store.save_checkpoint(
+            checkpoint_id,
+            cp,
+            label=label,
+            runner_state=runner_state,
+        )
+        await self._emit(
+            event_type=ExperimentEventType.CHECKPOINT_CREATED,
+            source=EventSource.RUNNER,
+            visibility=EventVisibility.SYSTEM,
+            tick=cp.state.tick,
+            payload=meta,
+        )
+        return meta
+
+    async def branch_from_checkpoint(
+        self,
+        checkpoint_id: str,
+        new_branch_id: str,
+        *,
+        evaluation_override: EvaluationConfig | None = None,
+        new_run_id: str | None = None,
+    ) -> "ExperimentRunner":
+        """Create an isolated ExperimentRunner branched from a saved checkpoint."""
+        loaded = self._store.get_checkpoint(checkpoint_id)
+        if loaded is None:
+            raise KeyError(f"Unknown checkpoint_id {checkpoint_id!r}.")
+        cp, runner_state, _meta = loaded
+
+        next_protocol = (
+            self._protocol.model_copy(update={"evaluation": evaluation_override})
+            if evaluation_override is not None
+            else self._protocol
+        )
+        branch_run_id = new_run_id or str(uuid4())
+        branched = ExperimentRunner(
+            scenario=self._scenario,
+            backend=self._backend,
+            store=self._store,
+            protocol=next_protocol,
+            seed=cp.seed,
+            model_id=self._model_id,
+            sampling=self._sampling,
+            manual_records=self._manual_records,
+            manual_version=self._manual_version,
+            manual_hash=self._manual_hash,
+            backend_endpoint=self._manifest.backend_endpoint,
+            model_revision=self._manifest.model_revision,
+            model_precision=self._manifest.model_precision,
+            model_quantization=self._manifest.model_quantization,
+            reference_experiment_id=self._manifest.reference_experiment_id,
+            run_id=branch_run_id,
+            branch_id=new_branch_id,
+            parent_run_id=self._run_id,
+            parent_checkpoint_id=checkpoint_id,
+            persist_initial_manifest=False,
+        )
+        branched._engine.restore(cp, branch_id=new_branch_id)
+        branched._participant = branched._engine.participant_interface()
+        branched._inspector = branched._engine.ground_truth_inspector()
+        branched._context = ContextManager(
+            next_protocol.context,
+            self._context.system_prompt,
+            turns=[
+                ContextTurn.model_validate(item)
+                for item in runner_state.get("context_turns", [])
+            ],
+        )
+        branched._predictions = PredictionTracker(
+            [
+                PredictionRecord.model_validate(item)
+                for item in runner_state.get("predictions", [])
+            ]
+        )
+        branched._budget = BudgetUsage.model_validate(runner_state.get("budget", {}))
+        branched._accumulated_seconds = float(
+            runner_state.get("accumulated_seconds", 0.0)
+        )
+        branched._last_action_outcome = runner_state.get("last_action_outcome")
+        branched._prev_operating_states = dict(
+            runner_state.get("prev_operating_states", {})
+        )
+        branched._first_intervention_tick = runner_state.get("first_intervention_tick")
+        branched._pending_observation = branched._engine.observe()
+        branched._status = ExperimentStatus.PAUSED
+        branched._manifest.completion_status = ExperimentStatus.PAUSED.value
+        self._store.create_experiment(branched._manifest)
+        await branched._emit(
+            event_type=ExperimentEventType.BRANCH_CREATED,
+            source=EventSource.RUNNER,
+            visibility=EventVisibility.SYSTEM,
+            tick=cp.state.tick,
+            payload={
+                "parent_run_id": self._run_id,
+                "parent_checkpoint_id": checkpoint_id,
+                "branch_id": new_branch_id,
+                "phase": next_protocol.evaluation.phase.value,
+            },
+        )
+        await branched._emit(
+            event_type=ExperimentEventType.SIMULATION_STATE_UPDATED,
+            source=EventSource.ENGINE,
+            visibility=EventVisibility.RESEARCHER,
+            tick=cp.state.tick,
+            payload=_snapshot_to_dict(branched._engine),
+        )
+        return branched
