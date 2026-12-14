@@ -1,0 +1,92 @@
+@import "tailwindcss";
+@import "@fontsource/space-grotesk/400.css";
+@import "@fontsource/space-grotesk/500.css";
+@import "@fontsource/space-grotesk/600.css";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
+@import "./tokens.css";
+
+@theme {
+  --font-sans: var(--asl-font-sans);
+  --font-mono: var(--asl-font-mono);
+
+  --text-xs: 10px;
+  --text-xs--line-height: 14px;
+  --text-sm: 11px;
+  --text-sm--line-height: 15px;
+  --text-base: 12px;
+  --text-base--line-height: 17px;
+  --text-md: 14px;
+  --text-md--line-height: 20px;
+  --text-lg: 16px;
+  --text-lg--line-height: 22px;
+  --text-xl: 24px;
+  --text-xl--line-height: 28px;
+
+  --color-app: var(--asl-bg-app);
+  --color-surface: var(--asl-bg-surface);
+  --color-surface-2: var(--asl-bg-surface-secondary);
+  --color-interactive: var(--asl-bg-interactive);
+  --color-interactive-hover: var(--asl-bg-interactive-hover);
+  --color-interactive-active: var(--asl-bg-interactive-active);
+  --color-overlay: var(--asl-bg-overlay);
+
+  --color-ink: var(--asl-text-primary);
+  --color-ink-secondary: var(--asl-text-secondary);
+  --color-ink-muted: var(--asl-text-muted);
+  --color-ink-disabled: var(--asl-text-disabled);
+  --color-ink-inverse: var(--asl-text-inverse);
+
+  --color-accent: var(--asl-accent);
+  --color-accent-hover: var(--asl-accent-hover);
+  --color-accent-fg: var(--asl-accent-fg);
+
+  --color-sep-subtle: var(--asl-border-subtle);
+  --color-sep: var(--asl-border-default);
+  --color-sep-strong: var(--asl-border-strong);
+  --color-focus: var(--asl-focus-ring);
+
+  --color-nominal: var(--asl-status-nominal);
+  --color-nominal-subtle: var(--asl-status-nominal-subtle);
+  --color-warning: var(--asl-status-warning);
+  --color-warning-subtle: var(--asl-status-warning-subtle);
+  --color-fault: var(--asl-status-fault);
+  --color-fault-subtle: var(--asl-status-fault-subtle);
+  --color-offline: var(--asl-status-offline);
+  --color-offline-subtle: var(--asl-status-offline-subtle);
+  --color-active: var(--asl-status-active);
+  --color-active-subtle: var(--asl-status-active-subtle);
+
+  --radius-xs: var(--asl-radius-xs);
+  --radius-sm: var(--asl-radius-sm);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--asl-bg-app);
+    color: var(--asl-text-primary);
+    font-family: var(--asl-font-sans);
+    font-size: var(--asl-text-base);
+    line-height: 17px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--asl-border-subtle);
+  }
+
+  :focus-visible {
+    outline: 1px solid var(--asl-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}

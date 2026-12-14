@@ -1,0 +1,121 @@
+/* ASL Design System — Semantic Design Tokens */
+/* Dark theme is the default; light theme overrides via [data-theme="light"]. */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Application & Surface Hierarchy (monochrome, flat, subtle contrast) */
+  --asl-bg-app: #0b0c0e;
+  --asl-bg-surface: #121417;
+  --asl-bg-surface-secondary: #181b20;
+  --asl-bg-interactive: #1e2229;
+  --asl-bg-interactive-hover: #262b33;
+  --asl-bg-interactive-active: #2e343e;
+  --asl-bg-overlay: rgba(11, 12, 14, 0.84);
+
+  /* Text Hierarchy */
+  --asl-text-primary: #eceef1;
+  --asl-text-secondary: #a1a8b3;
+  --asl-text-muted: #6c7380;
+  --asl-text-disabled: #464c56;
+  --asl-text-inverse: #0b0c0e;
+
+  /* Monochrome Accent / Primary Action */
+  --asl-accent: #e5e7eb;
+  --asl-accent-hover: #ffffff;
+  --asl-accent-fg: #0b0c0e;
+
+  /* Separators & Focus */
+  --asl-border-subtle: #20242b;
+  --asl-border-default: #2b303a;
+  --asl-border-strong: #3d4452;
+  --asl-focus-ring: #d1d5db;
+
+  /* Equipment & Telemetry State Semantics (used sparingly) */
+  --asl-status-nominal: #4ade80;
+  --asl-status-nominal-subtle: rgba(74, 222, 128, 0.12);
+  --asl-status-warning: #fbbf24;
+  --asl-status-warning-subtle: rgba(251, 191, 36, 0.12);
+  --asl-status-fault: #f87171;
+  --asl-status-fault-subtle: rgba(248, 113, 113, 0.14);
+  --asl-status-offline: #6c7380;
+  --asl-status-offline-subtle: rgba(108, 115, 128, 0.12);
+  --asl-status-active: #93c5fd;
+  --asl-status-active-subtle: rgba(147, 197, 253, 0.12);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Application & Surface Hierarchy */
+  --asl-bg-app: #f6f7f8;
+  --asl-bg-surface: #ffffff;
+  --asl-bg-surface-secondary: #eceff2;
+  --asl-bg-interactive: #e4e7ec;
+  --asl-bg-interactive-hover: #dadfe6;
+  --asl-bg-interactive-active: #cfd5de;
+  --asl-bg-overlay: rgba(246, 247, 248, 0.84);
+
+  /* Text Hierarchy */
+  --asl-text-primary: #111317;
+  --asl-text-secondary: #4a515d;
+  --asl-text-muted: #767e8c;
+  --asl-text-disabled: #a5acb8;
+  --asl-text-inverse: #ffffff;
+
+  /* Monochrome Accent / Primary Action */
+  --asl-accent: #181b20;
+  --asl-accent-hover: #000000;
+  --asl-accent-fg: #ffffff;
+
+  /* Separators & Focus */
+  --asl-border-subtle: #e2e5ea;
+  --asl-border-default: #cfd4dc;
+  --asl-border-strong: #adb5c2;
+  --asl-focus-ring: #181b20;
+
+  /* Equipment & Telemetry State Semantics */
+  --asl-status-nominal: #15803d;
+  --asl-status-nominal-subtle: rgba(21, 128, 61, 0.1);
+  --asl-status-warning: #b45309;
+  --asl-status-warning-subtle: rgba(180, 83, 9, 0.1);
+  --asl-status-fault: #b91c1c;
+  --asl-status-fault-subtle: rgba(185, 28, 28, 0.1);
+  --asl-status-offline: #6b7280;
+  --asl-status-offline-subtle: rgba(107, 114, 128, 0.1);
+  --asl-status-active: #1d4ed8;
+  --asl-status-active-subtle: rgba(29, 78, 216, 0.1);
+}
+
+:root {
+  /* Typography */
+  --asl-font-sans: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --asl-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Compact Typography Scale */
+  --asl-text-xs: 10px;
+  --asl-text-sm: 11px;
+  --asl-text-base: 12px;
+  --asl-text-md: 14px;
+  --asl-text-lg: 16px;
+  --asl-text-xl: 24px;
+
+  /* Spacing & Dimensions */
+  --asl-space-1: 4px;
+  --asl-space-2: 8px;
+  --asl-space-3: 12px;
+  --asl-space-4: 16px;
+  --asl-space-6: 24px;
+  --asl-space-8: 32px;
+
+  --asl-header-height: 36px;
+  --asl-statusbar-height: 24px;
+  --asl-sidebar-width: 196px;
+  --asl-inspector-width: 320px;
+
+  /* Flat Border Radius */
+  --asl-radius-none: 0px;
+  --asl-radius-xs: 2px;
+  --asl-radius-sm: 3px;
+}
