@@ -149,7 +149,7 @@ def create_router(
             runner = manager.create_experiment(req)
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return runner.snapshot_summary()
+        return manager.runner_summary(runner)
 
     @router.get("/api/experiments/{run_id}")
     async def get_experiment(run_id: str) -> dict[str, Any]:
@@ -220,7 +220,7 @@ def create_router(
         """Execute one cognitive cycle and return updated summary."""
         runner = _require_runner(run_id)
         await runner.step_once()
-        return runner.snapshot_summary()
+        return manager.runner_summary(runner)
 
     @router.post("/api/experiments/{run_id}/stop")
     async def stop_experiment(run_id: str) -> dict[str, Any]:
@@ -235,9 +235,13 @@ def create_router(
         req: ResetExperimentRequest | None = None,
     ) -> dict[str, Any]:
         """Reset an experiment with optional new seed."""
-        runner = _require_runner(run_id)
-        await runner.reset(req.seed if req is not None else None)
-        return runner.snapshot_summary()
+        try:
+            return await manager.reset_experiment(
+                run_id,
+                req.seed if req is not None else None,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.post("/api/experiments/{run_id}/interventions")
     async def inject_intervention(
@@ -295,7 +299,7 @@ def create_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return branched.snapshot_summary()
+        return manager.runner_summary(branched)
 
     @router.get("/api/experiments/{run_id}/export")
     async def export_experiment(run_id: str) -> dict[str, Any]:

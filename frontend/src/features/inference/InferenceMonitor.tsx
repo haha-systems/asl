@@ -56,7 +56,7 @@ export function InferenceMonitor({
       ? outputTokens / (lastLatency / 1000)
       : null;
 
-  const maxCtxChars = Number((manifest?.context_config?.max_chars as number | undefined) ?? 64000);
+  const maxCtxChars = Number((manifest?.context_policy?.max_chars as number | undefined) ?? 64000);
   const currentCtxChars = budgetUsage?.last_context_chars ?? streaming.lastContextChars ?? 0;
 
   return (

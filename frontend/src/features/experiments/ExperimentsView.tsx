@@ -88,7 +88,7 @@ export function ExperimentsView({
               render: (r) => (
                 <span className="font-mono text-xs text-ink-secondary">
                   {r.model_id || r.backend_name} ·{" "}
-                  {String((r.context_config as Record<string, unknown>).policy ?? "—")}
+                  {String(r.context_policy?.policy ?? "—")}
                 </span>
               ),
             },

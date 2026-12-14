@@ -89,7 +89,7 @@ export interface ExperimentManifest {
   model_precision: string | null;
   model_quantization: string | null;
   sampling: Record<string, unknown>;
-  context_config: Record<string, unknown>;
+  context_policy: Record<string, unknown>;
   participant_instructions: string;
   operating_manual_version: string | null;
   operating_manual_hash: string | null;
@@ -99,8 +99,7 @@ export interface ExperimentManifest {
   reference_experiment_id: string | null;
   parent_run_id: string | null;
   parent_checkpoint_id: string | null;
-  created_at_utc: string;
-  started_at_utc: string | null;
+  started_at_utc: string;
   completed_at_utc: string | null;
   completion_status: string;
   is_active?: boolean;

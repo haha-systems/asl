@@ -308,19 +308,42 @@ class ExperimentManager:
         self._runners[branched.run_id] = branched
         return branched
 
+    def runner_summary(self, runner: ExperimentRunner) -> dict[str, Any]:
+        """Return runner summary annotated with active runner state."""
+        summary = runner.snapshot_summary()
+        manifest = dict(summary["manifest"])
+        manifest["is_active"] = True
+        summary["manifest"] = manifest
+        return summary
+
+    async def reset_experiment(
+        self,
+        run_id: str,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Reset an active runner and register its new run identifier."""
+        runner = self._runners.get(run_id)
+        if runner is None:
+            raise KeyError(f"No active experiment runner for {run_id!r}.")
+        await runner.reset(seed)
+        self._runners[runner.run_id] = runner
+        return self.runner_summary(runner)
+
     def get_experiment_detail(self, run_id: str) -> dict[str, Any]:
         """Return live runner summary or reconstructed persisted summary."""
         runner = self._runners.get(run_id)
         if runner is not None:
-            return runner.snapshot_summary()
+            return self.runner_summary(runner)
 
         manifest = self._store.get_manifest(run_id)
         if manifest is None:
             raise KeyError(f"Unknown experiment run_id {run_id!r}.")
         playback = ExperimentPlayback(self._store).reconstruct(run_id)
         last_frame = playback.frames[-1] if playback.frames else None
+        manifest_dict = manifest.model_dump()
+        manifest_dict["is_active"] = False
         return {
-            "manifest": manifest.model_dump(),
+            "manifest": manifest_dict,
             "status": manifest.completion_status,
             "tick": (
                 last_frame.tick if last_frame and last_frame.tick is not None else 0
