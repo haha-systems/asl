@@ -1,0 +1,14 @@
+{
+  "description": "Remote LAN inference server configuration (never store API credentials in git)",
+  "backend_type": "openai_compatible",
+  "base_url": "http://mac-mini.local:8080/v1",
+  "model_id": "mlx-community/gemma-4-e2b-it-4bit",
+  "api_key": null,
+  "timeout_s": 120.0,
+  "sampling": {
+    "temperature": 0.2,
+    "top_p": 0.95,
+    "max_tokens": 1024,
+    "seed": 42
+  }
+}

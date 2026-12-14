@@ -1,0 +1,407 @@
+import { useEffect, useState } from "react";
+import { StatusIndicator } from "@/components/data/StatusIndicator";
+import { ErrorState } from "@/components/feedback/ErrorState";
+import { Button } from "@/components/inputs/Button";
+import { Checkbox } from "@/components/inputs/Checkbox";
+import { Input } from "@/components/inputs/Input";
+import { Select } from "@/components/inputs/Select";
+import { Grid } from "@/components/layout/Grid";
+import { Row } from "@/components/layout/Row";
+import { Stack } from "@/components/layout/Stack";
+import { Dialog } from "@/components/primitives/Dialog";
+import { Caption } from "@/components/typography/Caption";
+import { Heading } from "@/components/typography/Heading";
+import { Label } from "@/components/typography/Label";
+import type {
+  BackendConfigPayload,
+  BackendTestResponse,
+  CreateExperimentRequest,
+  ReferenceExperimentDescriptor,
+  ScenarioDescriptor,
+} from "@/types/api";
+
+export interface NewExperimentDialogProps {
+  open: boolean;
+  onClose: () => void;
+  scenarios: readonly ScenarioDescriptor[];
+  referenceExperiments: readonly ReferenceExperimentDescriptor[];
+  initialBackend: BackendConfigPayload;
+  backendTestResult: BackendTestResponse | null;
+  onTestBackend: (cfg: BackendConfigPayload) => Promise<BackendTestResponse>;
+  onCreate: (req: CreateExperimentRequest) => Promise<void>;
+}
+
+/** Configuration dialog for inference connection, protocol, context policy, and experiment budgets. */
+export function NewExperimentDialog({
+  open,
+  onClose,
+  scenarios,
+  referenceExperiments,
+  initialBackend,
+  backendTestResult,
+  onTestBackend,
+  onCreate,
+}: NewExperimentDialogProps) {
+  const [scenarioId, setScenarioId] = useState(
+    scenarios[0]?.scenario_id ?? "odyssey_human_spacecraft",
+  );
+  const [referenceId, setReferenceId] = useState<string>("exp_b_electrical");
+  const [seed, setSeed] = useState("101");
+
+  const [backendType, setBackendType] = useState<"openai_compatible" | "scripted">(
+    initialBackend.backend_type,
+  );
+  const [baseUrl, setBaseUrl] = useState(initialBackend.base_url || "http://127.0.0.1:8080/v1");
+  const [modelId, setModelId] = useState(initialBackend.model_id);
+  const [apiKey, setApiKey] = useState("");
+  const [scriptedId, setScriptedId] = useState(initialBackend.scripted_experiment_id);
+
+  const [temperature, setTemperature] = useState("0.2");
+  const [topP, setTopP] = useState("0.95");
+  const [maxTokens, setMaxTokens] = useState("1024");
+  const [inferenceSeed, setInferenceSeed] = useState("");
+
+  const [contextPolicy, setContextPolicy] = useState<"full" | "bounded" | "stateless">("bounded");
+  const [maxTurns, setMaxTurns] = useState("6");
+  const [includeManual, setIncludeManual] = useState(true);
+  const [stepDelayS, setStepDelayS] = useState("0.0");
+  const [maxTicks, setMaxTicks] = useState("12");
+  const [maxActions, setMaxActions] = useState("12");
+  const [maxRequests, setMaxRequests] = useState("24");
+  const [evalPhase, setEvalPhase] = useState(false);
+
+  const [testing, setTesting] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (scenarios.length > 0 && !scenarioId) {
+      setScenarioId(scenarios[0]!.scenario_id);
+    }
+  }, [scenarioId, scenarios]);
+
+  useEffect(() => {
+    if (referenceId && referenceId !== "custom") {
+      setScriptedId(referenceId);
+      const match = referenceExperiments.find((r) => r.experiment_id === referenceId);
+      if (match) {
+        setSeed(String(match.seed));
+      }
+    }
+  }, [referenceExperiments, referenceId]);
+
+  const buildBackendPayload = (): BackendConfigPayload => ({
+    backend_type: backendType,
+    base_url: baseUrl.trim(),
+    model_id: modelId.trim(),
+    api_key: apiKey.trim() || null,
+    timeout_s: 60,
+    scripted_experiment_id: scriptedId,
+    scripted_chunk_delay_s: 0.01,
+  });
+
+  const handleTest = async () => {
+    setTesting(true);
+    setLocalError(null);
+    try {
+      const res = await onTestBackend(buildBackendPayload());
+      if (res.models.length > 0 && !modelId.trim()) {
+        setModelId(res.models[0]!.model_id);
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleSubmit = async () => {
+    setCreating(true);
+    setLocalError(null);
+    try {
+      const req: CreateExperimentRequest = {
+        scenario_id: scenarioId,
+        reference_experiment_id: referenceId === "custom" ? null : referenceId,
+        seed: Number(seed) || 101,
+        backend: buildBackendPayload(),
+        sampling: {
+          temperature: Number(temperature) || 0.2,
+          top_p: Number(topP) || 0.95,
+          max_tokens: Number(maxTokens) || 1024,
+          seed: inferenceSeed.trim() ? Number(inferenceSeed) : null,
+        },
+        protocol: {
+          step_delay_s: Number(stepDelayS) || 0,
+          context: {
+            policy: contextPolicy,
+            max_turns: Math.max(1, Number(maxTurns) || 6),
+            include_operating_manual: includeManual,
+          },
+          budgets: {
+            max_ticks: Math.max(1, Number(maxTicks) || 12),
+            max_actions: Math.max(0, Number(maxActions) || 12),
+            max_inference_requests: Math.max(1, Number(maxRequests) || 24),
+          },
+          evaluation: {
+            phase: evalPhase ? "evaluation" : "learning",
+            disable_context_writes: evalPhase,
+          },
+        },
+        interventions: [],
+      };
+      await onCreate(req);
+      onClose();
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      title="Configure New Experiment"
+      description="Configure Odyssey simulation seed, inference provider, context policy, and resource budgets."
+      width="lg"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button variant="primary" loading={creating} onClick={() => void handleSubmit()}>
+            Create Experiment
+          </Button>
+        </>
+      }
+    >
+      <Stack gap="4">
+        {localError && <ErrorState message={localError} />}
+
+        <Stack gap="2">
+          <Heading level={3}>1. Scenario & Reference Protocol</Heading>
+          <Grid cols={3} gap="2">
+            <div>
+              <Label htmlFor="new-scenario">Scenario</Label>
+              <Select
+                id="new-scenario"
+                value={scenarioId}
+                onChange={(e) => setScenarioId(e.target.value)}
+                options={
+                  scenarios.length > 0
+                    ? scenarios.map((s) => ({
+                        value: s.scenario_id,
+                        label: `${s.scenario_id} (v${s.scenario_version})`,
+                      }))
+                    : [{ value: "odyssey_human_spacecraft", label: "odyssey_human_spacecraft" }]
+                }
+              />
+            </div>
+            <div>
+              <Label htmlFor="new-ref">Reference Experiment</Label>
+              <Select
+                id="new-ref"
+                value={referenceId}
+                onChange={(e) => setReferenceId(e.target.value)}
+                options={[
+                  ...referenceExperiments.map((r) => ({
+                    value: r.experiment_id,
+                    label: `${r.title} (${r.intervention_count} int)`,
+                  })),
+                  { value: "custom", label: "Custom (no scheduled faults)" },
+                ]}
+              />
+            </div>
+            <div>
+              <Label htmlFor="new-seed">Simulation Seed</Label>
+              <Input id="new-seed" mono value={seed} onChange={(e) => setSeed(e.target.value)} />
+            </div>
+          </Grid>
+        </Stack>
+
+        <Stack gap="2">
+          <Row justify="between">
+            <Heading level={3}>2. Inference Backend & Model</Heading>
+            <Button size="xs" variant="secondary" loading={testing} onClick={() => void handleTest()}>
+              Test Connection
+            </Button>
+          </Row>
+
+          <Grid cols={2} gap="2">
+            <div>
+              <Label htmlFor="new-backend-type">Provider Mode</Label>
+              <Select
+                id="new-backend-type"
+                value={backendType}
+                onChange={(e) =>
+                  setBackendType(e.target.value as "openai_compatible" | "scripted")
+                }
+                options={[
+                  { value: "scripted", label: "Deterministic Scripted Participant (No Server)" },
+                  { value: "openai_compatible", label: "OpenAI-Compatible HTTP (Gemma / MLX / Ollama / LM Studio)" },
+                ]}
+              />
+            </div>
+            {backendType === "scripted" ? (
+              <div>
+                <Label htmlFor="new-scripted-profile">Scripted Scenario Script</Label>
+                <Select
+                  id="new-scripted-profile"
+                  value={scriptedId}
+                  onChange={(e) => setScriptedId(e.target.value)}
+                  options={[
+                    { value: "exp_a_nominal", label: "exp_a_nominal" },
+                    { value: "exp_b_electrical", label: "exp_b_electrical" },
+                    { value: "exp_c_thermal", label: "exp_c_thermal" },
+                    { value: "exp_d_atmospheric", label: "exp_d_atmospheric" },
+                    { value: "exp_e_conflicting_evidence", label: "exp_e_conflicting_evidence" },
+                  ]}
+                />
+              </div>
+            ) : (
+              <div>
+                <Label htmlFor="new-endpoint">Endpoint URL</Label>
+                <Input
+                  id="new-endpoint"
+                  mono
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:8080/v1"
+                />
+              </div>
+            )}
+          </Grid>
+
+          {backendType === "openai_compatible" && (
+            <Grid cols={2} gap="2">
+              <div>
+                <Label htmlFor="new-model">Model Identifier</Label>
+                {backendTestResult?.models && backendTestResult.models.length > 0 ? (
+                  <Select
+                    id="new-model"
+                    value={modelId}
+                    onChange={(e) => setModelId(e.target.value)}
+                    options={backendTestResult.models.map((m) => ({
+                      value: m.model_id,
+                      label: m.model_id,
+                    }))}
+                  />
+                ) : (
+                  <Input
+                    id="new-model"
+                    mono
+                    value={modelId}
+                    onChange={(e) => setModelId(e.target.value)}
+                    placeholder="e.g. google/gemma-4-e2b"
+                  />
+                )}
+              </div>
+              <div>
+                <Label htmlFor="new-apikey">API Key (optional, never persisted)</Label>
+                <Input
+                  id="new-apikey"
+                  type="password"
+                  mono
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder="Leave blank for local server"
+                />
+              </div>
+            </Grid>
+          )}
+
+          {backendTestResult && (
+            <Row gap="2">
+              <StatusIndicator
+                compact
+                tone={backendTestResult.available ? "nominal" : "fault"}
+                label={backendTestResult.available ? "CONNECTED" : "UNAVAILABLE"}
+              />
+              <Caption mono>
+                {backendTestResult.backend_name} ({backendTestResult.models.length} models discovered)
+                {backendTestResult.error ? ` — ${backendTestResult.error}` : ""}
+              </Caption>
+            </Row>
+          )}
+        </Stack>
+
+        <Stack gap="2">
+          <Heading level={3}>3. Context Policy, Sampling & Budgets</Heading>
+          <Grid cols={4} gap="2">
+            <div>
+              <Label htmlFor="new-ctx-policy">Context Policy</Label>
+              <Select
+                id="new-ctx-policy"
+                value={contextPolicy}
+                onChange={(e) =>
+                  setContextPolicy(e.target.value as "full" | "bounded" | "stateless")
+                }
+                options={[
+                  { value: "full", label: "Full history" },
+                  { value: "bounded", label: "Bounded window" },
+                  { value: "stateless", label: "Stateless (current tick)" },
+                ]}
+              />
+            </div>
+            <div>
+              <Label htmlFor="new-max-turns">Max Context Turns</Label>
+              <Input
+                id="new-max-turns"
+                mono
+                value={maxTurns}
+                disabled={contextPolicy !== "bounded"}
+                onChange={(e) => setMaxTurns(e.target.value)}
+              />
+            </div>
+            <div>
+              <Label htmlFor="new-temp">Temperature</Label>
+              <Input id="new-temp" mono value={temperature} onChange={(e) => setTemperature(e.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="new-topp">Top P</Label>
+              <Input id="new-topp" mono value={topP} onChange={(e) => setTopP(e.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="new-maxtok">Max Output Tokens</Label>
+              <Input id="new-maxtok" mono value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="new-infseed">Inference Seed</Label>
+              <Input id="new-infseed" mono placeholder="Optional" value={inferenceSeed} onChange={(e) => setInferenceSeed(e.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="new-ticks">Max Ticks</Label>
+              <Input id="new-ticks" mono value={maxTicks} onChange={(e) => setMaxTicks(e.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="new-reqs">Max Inference Reqs</Label>
+              <Input id="new-reqs" mono value={maxRequests} onChange={(e) => setMaxRequests(e.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="new-actions">Max Actions</Label>
+              <Input id="new-actions" mono value={maxActions} onChange={(e) => setMaxActions(e.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="new-delay">Step Delay (s)</Label>
+              <Input id="new-delay" mono value={stepDelayS} onChange={(e) => setStepDelayS(e.target.value)} />
+            </div>
+          </Grid>
+
+          <Row gap="4" wrap>
+            <Checkbox
+              checked={includeManual}
+              onChange={setIncludeManual}
+              label="Include Odyssey Operating Manual in participant context"
+            />
+            <Checkbox
+              checked={evalPhase}
+              onChange={setEvalPhase}
+              label="Isolated Evaluation Phase (disable context writes)"
+            />
+          </Row>
+        </Stack>
+      </Stack>
+    </Dialog>
+  );
+}

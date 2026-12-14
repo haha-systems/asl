@@ -21,16 +21,24 @@ ASL supports experiments for three research hypotheses:
 
 - `src/asl/engine/` — Common deterministic simulation engine.
 - `src/asl/scenarios/` — Spacecraft scenario definitions.
-- `src/asl/scenarios/human/` — Human spacecraft scenario.
+- `src/asl/scenarios/human/` — Human spacecraft scenario (`Odyssey`).
 - `src/asl/scenarios/alien/` — Alien spacecraft scenario.
-- `src/asl/experiments/` — Experimental protocols and evaluation tools.
-- `tests/` — Automated test suite.
-- `docs/` — Architecture and research documentation.
+- `src/asl/inference/` — Backend-independent inference protocol (`OpenAICompatibleBackend`, `ScriptedInferenceBackend`).
+- `src/asl/events/` — Append-only event schemas, SQLite store, manifest sanitization, JSONL export, and offline playback.
+- `src/asl/experiments/` — Model-independent experiment runner, cognitive cycle, context policies, prediction tracker, and reference experiments (A–E).
+- `src/asl/server/` — FastAPI HTTP + WebSocket API server (`asl-server`).
+- `frontend/` — React + TypeScript + Tailwind CSS v4 research console and Storybook design system.
+- `configs/` — Example local and remote inference server configurations.
+- `scripts/` — Single-command development launch script (`dev.sh`).
+- `tests/` — Automated backend test suite.
+- `docs/` — Architecture, engine semantics, and Gemma quickstart guides.
 - `notebooks/` — Research notebooks.
 - `results/` — Experimental output files.
 
 ## Documentation
 
+- [Platform Architecture](docs/architecture.md) — Five-component design, event envelopes, isolation boundaries, and playback semantics.
+- [Gemma 4 E2B Quickstart](docs/gemma_quickstart.md) — Instructions for connecting local/remote Gemma 4 E2B servers and running Odyssey experiments.
 - [Common Simulation Engine](docs/engine.md) — Simulation lifecycle, state boundaries, and rule execution semantics.
 - [Odyssey Operating Manual](docs/odyssey_operating_manual.md) — Participant-facing knowledge records for the Odyssey spacecraft.
 - [Odyssey Engineering Specification](docs/odyssey_engineering_spec.md) — Researcher-only physical model, equations, and intervention details.
@@ -53,26 +61,40 @@ ASL supports experiments for three research hypotheses:
 
 ## Setup and Verification
 
-Install the package and development tools:
+Install Python and frontend dependencies:
 
 ```sh
 uv sync
+cd frontend && npm install && cd ..
 ```
 
-Run the test suite:
+Start the FastAPI backend and React research console together:
+
+```sh
+./scripts/dev.sh
+```
+
+Or run them separately:
+
+```sh
+uv run asl-server --port 8000
+cd frontend && npm run dev
+```
+
+Run backend tests, linting, and format checks:
 
 ```sh
 uv run pytest
-```
-
-Run the linter:
-
-```sh
 uv run ruff check .
+uv run ruff format --check .
 ```
 
-Check the code format:
+Run frontend typecheck, tests, build, and Storybook build:
 
 ```sh
-uv run ruff format --check .
+cd frontend
+npm run typecheck
+npm run test
+npm run build
+npm run build-storybook
 ```
