@@ -8,10 +8,13 @@ from asl.engine.changes import ConflictPolicy
 from asl.engine.errors import ScenarioConfigurationError
 from asl.engine.rules import ActionHandler, SimulationRule
 from asl.engine.types import (
+    ActionPermissionSpec,
     ComponentSpec,
     Connection,
     ObservationSpec,
     ResourceSpec,
+    compute_canonical_digest,
+    encode_property_value,
     validate_finite_number,
     validate_identifier,
 )
@@ -23,8 +26,15 @@ _EMPTY_HANDLERS: Mapping[ActionHandlerKey, ActionHandler] = MappingProxyType({})
 
 @dataclass(frozen=True, slots=True)
 class ScenarioDefinition:
-    """Immutable, validated definition of a simulated environment."""
+    """Immutable, validated definition of a simulated environment.
 
+    Rule callbacks and action handlers must be stateless functions of their
+    context. All mutable simulation state resides inside SimulationEngine.
+    Changes to rule or action handler behavior require a new scenario_version.
+    """
+
+    scenario_id: str
+    scenario_version: str
     time_step: float
     components: Mapping[str, ComponentSpec]
     resources: Mapping[str, ResourceSpec]
@@ -34,10 +44,30 @@ class ScenarioDefinition:
         default_factory=lambda: _EMPTY_HANDLERS
     )
     observation_spec: ObservationSpec = field(default_factory=ObservationSpec)
+    action_permission_spec: ActionPermissionSpec | None = None
     conflict_policy: ConflictPolicy = ConflictPolicy.REJECT
+    compatibility_id: str = field(init=False)
+    _permission_lookup: Mapping[str, tuple[str, tuple[str, ...]]] = field(
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
-        """Validate all scenario components, resources, rules, and boundaries."""
+        """Validate all scenario components, rules, permissions, and boundaries."""
+        valid_scenario_id = validate_identifier(
+            self.scenario_id,
+            "scenario_id",
+            error_cls=ScenarioConfigurationError,
+        )
+        valid_scenario_version = validate_identifier(
+            self.scenario_version,
+            "scenario_version",
+            error_cls=ScenarioConfigurationError,
+        )
+        object.__setattr__(self, "scenario_id", valid_scenario_id)
+        object.__setattr__(self, "scenario_version", valid_scenario_version)
+
         valid_step = validate_finite_number(
             self.time_step,
             "time_step",
@@ -50,6 +80,14 @@ class ScenarioDefinition:
         if not isinstance(self.conflict_policy, ConflictPolicy):
             raise ScenarioConfigurationError(
                 "conflict_policy must be a ConflictPolicy."
+            )
+
+        if self.action_permission_spec is not None and not isinstance(
+            self.action_permission_spec,
+            ActionPermissionSpec,
+        ):
+            raise ScenarioConfigurationError(
+                "action_permission_spec must be an ActionPermissionSpec or None."
             )
 
         frozen_components: dict[str, ComponentSpec] = {}
@@ -141,6 +179,7 @@ class ScenarioDefinition:
             frozen_handlers[key] = self.action_handlers[key]
         object.__setattr__(self, "action_handlers", MappingProxyType(frozen_handlers))
 
+        seen_obs_public_ids: set[str] = set()
         for comp_id, comp_obs_spec in self.observation_spec.components.items():
             if comp_id not in frozen_components:
                 raise ScenarioConfigurationError(
@@ -153,6 +192,17 @@ class ScenarioDefinition:
                         f"ObservationSpec property {prop_name!r} does not exist on "
                         f"component {comp_id!r}."
                     )
+            visible_key = (
+                comp_obs_spec.public_id
+                if comp_obs_spec.public_id is not None
+                else (comp_id if comp_obs_spec.expose_component_id else None)
+            )
+            if visible_key is not None:
+                if visible_key in seen_obs_public_ids:
+                    raise ScenarioConfigurationError(
+                        f"Duplicate observable component key {visible_key!r}."
+                    )
+                seen_obs_public_ids.add(visible_key)
 
         for resource_id in self.observation_spec.observable_resources:
             if resource_id not in frozen_resources:
@@ -160,16 +210,164 @@ class ScenarioDefinition:
                     f"ObservationSpec references unknown resource {resource_id!r}."
                 )
 
+        permission_lookup: dict[str, tuple[str, tuple[str, ...]]] = {}
+        if self.action_permission_spec is not None:
+            for comp_id, perm in self.action_permission_spec.components.items():
+                if comp_id not in frozen_components:
+                    raise ScenarioConfigurationError(
+                        f"ActionPermissionSpec references unknown component "
+                        f"{comp_id!r}."
+                    )
+                component = frozen_components[comp_id]
+                for action_name in perm.allowed_actions:
+                    if action_name not in component.supported_actions:
+                        raise ScenarioConfigurationError(
+                            f"ActionPermissionSpec action {action_name!r} is not "
+                            f"supported by component {comp_id!r}."
+                        )
+                public_key = perm.public_id if perm.public_id is not None else comp_id
+                if public_key in permission_lookup:
+                    raise ScenarioConfigurationError(
+                        f"Duplicate participant action handle {public_key!r}."
+                    )
+                permission_lookup[public_key] = (comp_id, perm.allowed_actions)
+        object.__setattr__(
+            self,
+            "_permission_lookup",
+            MappingProxyType(permission_lookup),
+        )
+
+        def _norm_float(value: float | None) -> float | None:
+            if value is None:
+                return None
+            return 0.0 if value == 0.0 else float(value)
+
+        permission_payload: list[dict[str, object]] | None = None
+        if self.action_permission_spec is not None:
+            permission_payload = [
+                {
+                    "component_id": cid,
+                    "public_id": perm.public_id,
+                    "allowed_actions": list(perm.allowed_actions),
+                }
+                for cid, perm in self.action_permission_spec.components.items()
+            ]
+
+        payload = {
+            "scenario_id": valid_scenario_id,
+            "scenario_version": valid_scenario_version,
+            "time_step": _norm_float(valid_step),
+            "conflict_policy": self.conflict_policy.value,
+            "components": [
+                {
+                    "component_id": comp.component_id,
+                    "component_type": comp.component_type,
+                    "operating_state": comp.operating_state,
+                    "properties": [
+                        [k, encode_property_value(v)]
+                        for k, v in comp.properties.items()
+                    ],
+                    "internal_state": [
+                        [k, encode_property_value(v)]
+                        for k, v in comp.internal_state.items()
+                    ],
+                    "supported_actions": list(comp.supported_actions),
+                }
+                for comp in frozen_components.values()
+            ],
+            "resources": [
+                {
+                    "resource_id": res.resource_id,
+                    "initial_quantity": _norm_float(res.initial_quantity),
+                    "min_quantity": _norm_float(res.min_quantity),
+                    "max_quantity": _norm_float(res.max_quantity),
+                }
+                for res in frozen_resources.values()
+            ],
+            "connections": [
+                [conn.source_id, conn.target_id, conn.connection_type]
+                for conn in sorted_connections
+            ],
+            "rules": [[rule.rule_id, rule.priority] for rule in sorted_rules],
+            "action_handlers": [
+                [comp_type, action_name] for comp_type, action_name in frozen_handlers
+            ],
+            "observation_spec": {
+                "expose_resources": self.observation_spec.expose_resources,
+                "action_rejection_visibility": (
+                    self.observation_spec.action_rejection_visibility.value
+                ),
+                "observable_resources": list(
+                    self.observation_spec.observable_resources
+                ),
+                "components": [
+                    {
+                        "component_id": cid,
+                        "public_id": comp_obs.public_id,
+                        "expose_component_id": comp_obs.expose_component_id,
+                        "expose_component_type": comp_obs.expose_component_type,
+                        "expose_operating_state": comp_obs.expose_operating_state,
+                        "expose_supported_actions": comp_obs.expose_supported_actions,
+                        "observable_properties": list(comp_obs.observable_properties),
+                    }
+                    for cid, comp_obs in self.observation_spec.components.items()
+                ],
+            },
+            "action_permission_spec": permission_payload,
+        }
+        object.__setattr__(
+            self,
+            "compatibility_id",
+            compute_canonical_digest("scenario", payload),
+        )
+
+    def resolve_action_permission(
+        self,
+        participant_component_id: str,
+        action_name: str,
+    ) -> tuple[str | None, str | None]:
+        """Resolve a participant component handle and check action permission."""
+        if self.action_permission_spec is None:
+            return participant_component_id, None
+        entry = self._permission_lookup.get(participant_component_id)
+        if entry is None:
+            return (
+                None,
+                "Participant is not permitted to address component "
+                f"{participant_component_id!r}.",
+            )
+        internal_cid, allowed_actions = entry
+        if action_name not in allowed_actions:
+            return (
+                None,
+                f"Participant is not permitted to execute action {action_name!r} "
+                f"on {participant_component_id!r} "
+                f"(internal component {internal_cid!r}).",
+            )
+        return internal_cid, None
+
 
 class ScenarioBuilder:
     """Mutable builder that registers scenario parts and creates a definition."""
 
     def __init__(
         self,
+        scenario_id: str,
+        scenario_version: str,
         time_step: float = 1.0,
         conflict_policy: ConflictPolicy = ConflictPolicy.REJECT,
     ) -> None:
-        """Initialize an empty scenario builder."""
+        """Initialize an empty scenario builder with explicit ID and version."""
+        valid_scenario_id = validate_identifier(
+            scenario_id,
+            "scenario_id",
+            error_cls=ScenarioConfigurationError,
+        )
+        valid_scenario_version = validate_identifier(
+            scenario_version,
+            "scenario_version",
+            error_cls=ScenarioConfigurationError,
+        )
         valid_step = validate_finite_number(
             time_step,
             "time_step",
@@ -181,6 +379,8 @@ class ScenarioBuilder:
             raise ScenarioConfigurationError(
                 "conflict_policy must be a ConflictPolicy."
             )
+        self._scenario_id: str = valid_scenario_id
+        self._scenario_version: str = valid_scenario_version
         self._time_step: float = valid_step
         self._conflict_policy: ConflictPolicy = conflict_policy
         self._components: dict[str, ComponentSpec] = {}
@@ -190,6 +390,7 @@ class ScenarioBuilder:
         self._rules: dict[str, SimulationRule] = {}
         self._action_handlers: dict[ActionHandlerKey, ActionHandler] = {}
         self._observation_spec: ObservationSpec = ObservationSpec()
+        self._action_permission_spec: ActionPermissionSpec | None = None
 
     def register_component(self, component: ComponentSpec) -> "ScenarioBuilder":
         """Register one component and reject duplicate identifiers."""
@@ -270,9 +471,19 @@ class ScenarioBuilder:
         self._observation_spec = observation_spec
         return self
 
+    def set_action_permission_spec(
+        self,
+        action_permission_spec: ActionPermissionSpec,
+    ) -> "ScenarioBuilder":
+        """Set the participant action permission specification."""
+        self._action_permission_spec = action_permission_spec
+        return self
+
     def build(self) -> ScenarioDefinition:
         """Build and validate the immutable ScenarioDefinition."""
         return ScenarioDefinition(
+            scenario_id=self._scenario_id,
+            scenario_version=self._scenario_version,
             time_step=self._time_step,
             components=self._components,
             resources=self._resources,
@@ -280,5 +491,6 @@ class ScenarioBuilder:
             rules=tuple(self._rules.values()),
             action_handlers=self._action_handlers,
             observation_spec=self._observation_spec,
+            action_permission_spec=self._action_permission_spec,
             conflict_policy=self._conflict_policy,
         )

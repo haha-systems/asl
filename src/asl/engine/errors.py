@@ -31,3 +31,11 @@ class ConflictingStateChangeError(StateChangeError):
 
 class ReplayError(SimulationError):
     """Error raised when a deterministic replay request is invalid."""
+
+
+class CheckpointError(SimulationError):
+    """Error raised when a checkpoint is invalid or incompatible."""
+
+
+class InterventionError(SimulationError):
+    """Error raised when a scheduled intervention is invalid."""

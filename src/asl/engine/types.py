@@ -1,8 +1,11 @@
 """Core immutable data types for the common simulation engine."""
 
+import hashlib
+import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from types import MappingProxyType
 
 from asl.engine.errors import ScenarioConfigurationError
@@ -13,6 +16,37 @@ _EMPTY_PROPERTIES: Mapping[str, PropertyValue] = MappingProxyType({})
 _EMPTY_COMPONENT_OBSERVATIONS: Mapping[str, "ComponentObservationSpec"] = (
     MappingProxyType({})
 )
+_EMPTY_COMPONENT_PERMISSIONS: Mapping[str, "ComponentActionPermission"] = (
+    MappingProxyType({})
+)
+
+
+class ActionRejectionVisibility(Enum):
+    """Controls how action rejection reasons appear to participants."""
+
+    NONE = "none"
+    GENERIC = "generic"
+    DETAILED = "detailed"
+
+
+def encode_property_value(value: PropertyValue) -> list[object]:
+    """Encode a PropertyValue with its runtime type for unambiguous hashing."""
+    normalized: PropertyValue = value
+    if isinstance(value, float) and value == 0.0:
+        normalized = 0.0
+    return [type(value).__name__, normalized]
+
+
+def compute_canonical_digest(prefix: str, payload: object) -> str:
+    """Compute a prefixed SHA-256 hex digest from a JSON-serializable payload."""
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    return f"{prefix}:{digest}"
 
 
 def validate_identifier(
@@ -422,15 +456,94 @@ class ActionRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ComponentActionPermission:
+    """Participant action permissions and optional opaque handle for one component."""
+
+    allowed_actions: tuple[str, ...] = ()
+    public_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate and sort permitted action names and optional public handle."""
+        object.__setattr__(
+            self,
+            "allowed_actions",
+            freeze_string_tuple(
+                self.allowed_actions,
+                "allowed_actions",
+                error_cls=ScenarioConfigurationError,
+            ),
+        )
+        if self.public_id is not None:
+            object.__setattr__(
+                self,
+                "public_id",
+                validate_identifier(
+                    self.public_id,
+                    "public_id",
+                    error_cls=ScenarioConfigurationError,
+                ),
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class ActionPermissionSpec:
+    """Scenario rules that define which components and actions participants access."""
+
+    components: Mapping[str, ComponentActionPermission] = field(
+        default_factory=lambda: _EMPTY_COMPONENT_PERMISSIONS
+    )
+
+    def __post_init__(self) -> None:
+        """Validate and freeze participant action permission rules."""
+        if not isinstance(self.components, Mapping):
+            raise ScenarioConfigurationError("components must be a mapping.")
+        frozen: dict[str, ComponentActionPermission] = {}
+        for component_id in sorted(self.components.keys(), key=str):
+            valid_id = validate_identifier(
+                component_id,
+                "permission component_id",
+                error_cls=ScenarioConfigurationError,
+            )
+            perm = self.components[component_id]
+            if not isinstance(perm, ComponentActionPermission):
+                raise ScenarioConfigurationError(
+                    "Each permission entry must be a ComponentActionPermission."
+                )
+            frozen[valid_id] = perm
+        object.__setattr__(self, "components", MappingProxyType(frozen))
+
+
+@dataclass(frozen=True, slots=True)
 class ComponentObservationSpec:
     """Observation visibility rules for one component."""
 
     observable_properties: tuple[str, ...] = ()
     expose_operating_state: bool = True
     expose_supported_actions: bool = True
+    expose_component_id: bool = True
+    expose_component_type: bool = True
+    public_id: str | None = None
 
     def __post_init__(self) -> None:
-        """Validate and sort observable property names."""
+        """Validate visibility flags, public handle, and property names."""
+        for flag_name in (
+            "expose_operating_state",
+            "expose_supported_actions",
+            "expose_component_id",
+            "expose_component_type",
+        ):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise ScenarioConfigurationError(f"{flag_name} must be a bool.")
+        if self.public_id is not None:
+            object.__setattr__(
+                self,
+                "public_id",
+                validate_identifier(
+                    self.public_id,
+                    "public_id",
+                    error_cls=ScenarioConfigurationError,
+                ),
+            )
         object.__setattr__(
             self,
             "observable_properties",
@@ -450,9 +563,22 @@ class ObservationSpec:
         default_factory=lambda: _EMPTY_COMPONENT_OBSERVATIONS
     )
     observable_resources: tuple[str, ...] = ()
+    expose_resources: bool = True
+    action_rejection_visibility: ActionRejectionVisibility = (
+        ActionRejectionVisibility.GENERIC
+    )
 
     def __post_init__(self) -> None:
         """Validate and freeze component and resource visibility rules."""
+        if not isinstance(self.expose_resources, bool):
+            raise ScenarioConfigurationError("expose_resources must be a bool.")
+        if not isinstance(
+            self.action_rejection_visibility,
+            ActionRejectionVisibility,
+        ):
+            raise ScenarioConfigurationError(
+                "action_rejection_visibility must be an ActionRejectionVisibility."
+            )
         if not isinstance(self.components, Mapping):
             raise ScenarioConfigurationError("components must be a mapping.")
         frozen: dict[str, ComponentObservationSpec] = {}
@@ -484,8 +610,8 @@ class ObservationSpec:
 class ComponentObservation:
     """Read-only observation of one component exposed to participants."""
 
-    component_id: str
-    component_type: str
+    component_id: str | None
+    component_type: str | None
     operating_state: str | None
     properties: Mapping[str, PropertyValue]
     supported_actions: tuple[str, ...]
@@ -507,15 +633,53 @@ class Observation:
     elapsed_time: float
     components: Mapping[str, ComponentObservation]
     resources: Mapping[str, float]
+    observation_id: str = ""
+    content_hash: str = field(init=False)
 
     def __post_init__(self) -> None:
-        """Freeze observed component and resource mappings."""
+        """Freeze observed mappings and compute content_hash and observation_id."""
         frozen_components = {
             cid: self.components[cid] for cid in sorted(self.components.keys())
         }
         object.__setattr__(self, "components", MappingProxyType(frozen_components))
 
         frozen_resources = {
-            rid: float(self.resources[rid]) for rid in sorted(self.resources.keys())
+            rid: (
+                0.0 if float(self.resources[rid]) == 0.0 else float(self.resources[rid])
+            )
+            for rid in sorted(self.resources.keys())
         }
         object.__setattr__(self, "resources", MappingProxyType(frozen_resources))
+
+        normalized_elapsed = (
+            0.0 if float(self.elapsed_time) == 0.0 else float(self.elapsed_time)
+        )
+        payload = {
+            "tick": self.tick,
+            "elapsed_time": normalized_elapsed,
+            "components": [
+                {
+                    "key": key,
+                    "component_id": comp.component_id,
+                    "component_type": comp.component_type,
+                    "operating_state": comp.operating_state,
+                    "properties": [
+                        [prop_name, encode_property_value(prop_val)]
+                        for prop_name, prop_val in comp.properties.items()
+                    ],
+                    "supported_actions": list(comp.supported_actions),
+                }
+                for key, comp in frozen_components.items()
+            ],
+            "resources": [[rid, qty] for rid, qty in frozen_resources.items()],
+        }
+        digest = compute_canonical_digest("content", payload)
+        object.__setattr__(self, "content_hash", digest)
+        if self.observation_id == "":
+            object.__setattr__(self, "observation_id", digest)
+        else:
+            object.__setattr__(
+                self,
+                "observation_id",
+                validate_identifier(self.observation_id, "observation_id"),
+            )

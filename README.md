@@ -32,6 +32,8 @@ ASL supports experiments for three research hypotheses:
 ## Documentation
 
 - [Common Simulation Engine](docs/engine.md) — Simulation lifecycle, state boundaries, and rule execution semantics.
+- [Odyssey Operating Manual](docs/odyssey_operating_manual.md) — Participant-facing knowledge records for the Odyssey spacecraft.
+- [Odyssey Engineering Specification](docs/odyssey_engineering_spec.md) — Researcher-only physical model, equations, and intervention details.
 
 ## Development Principles
 
