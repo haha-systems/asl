@@ -11,6 +11,7 @@ import { Panel } from "@/components/layout/Panel";
 import { Row } from "@/components/layout/Row";
 import { Stack } from "@/components/layout/Stack";
 import { Caption } from "@/components/typography/Caption";
+import { Code } from "@/components/typography/Code";
 import type { ExperimentManifest } from "@/types/api";
 
 export interface ExperimentsViewProps {
@@ -42,6 +43,7 @@ export function ExperimentsView({
   onExportRun,
 }: ExperimentsViewProps) {
   const [exportNote, setExportNote] = useState<string | null>(null);
+  const [frozenPromptTab, setFrozenPromptTab] = useState<"system" | "tick">("system");
 
   const handleExport = async (runId: string) => {
     const res = await onExportRun(runId);
@@ -164,7 +166,7 @@ export function ExperimentsView({
                 {
                   key: "scenario",
                   label: "Scenario",
-                  value: `${activeManifest.scenario_id} v${activeManifest.scenario_version}`,
+                  value: `${activeManifest.scenario_id} v${activeManifest.scenario_version}${activeManifest.crew_configuration ? ` (${activeManifest.crew_configuration})` : ""}`,
                   mono: true,
                 },
                 {
@@ -183,6 +185,27 @@ export function ExperimentsView({
                   key: "backend",
                   label: "Backend / Model",
                   value: `${activeManifest.backend_name} (${activeManifest.backend_version}) · ${activeManifest.model_id ?? "—"}`,
+                  mono: true,
+                },
+                {
+                  key: "reasoning",
+                  label: "Provider / Reasoning",
+                  value: (() => {
+                    const rc = activeManifest.reasoning_config ?? {};
+                    const providerName = activeManifest.backend_provider ?? "generic";
+                    const budget = rc.effective_reasoning_budget_tokens;
+                    const effort = rc.effective_reasoning_effort;
+                    const cap = rc.effective_completion_limit_tokens;
+                    const mode =
+                      typeof budget === "number"
+                        ? `budget=${budget}`
+                        : typeof effort === "string"
+                          ? `effort=${effort}`
+                          : rc.effective_reasoning_enabled === false
+                            ? "disabled"
+                            : "default";
+                    return `${providerName} · ${mode}${typeof cap === "number" ? ` / cap=${cap}` : ""}`;
+                  })(),
                   mono: true,
                 },
                 {
@@ -210,6 +233,20 @@ export function ExperimentsView({
                   mono: true,
                 },
                 {
+                  key: "prompt",
+                  label: "Prompt / Schema Ver",
+                  value: `${activeManifest.prompt_id ?? "p0"} v${activeManifest.prompt_version ?? "—"} · schema v${activeManifest.response_schema_version ?? "1.0.0"}`,
+                  mono: true,
+                },
+                {
+                  key: "prompt_hash",
+                  label: "Prompt Bundle Hash",
+                  value: activeManifest.prompt_hashes?.bundle
+                    ? `${activeManifest.prompt_hashes.bundle.slice(0, 22)}...`
+                    : "—",
+                  mono: true,
+                },
+                {
                   key: "schema_hash",
                   label: "Response Schema",
                   value: activeManifest.response_schema_hash
@@ -231,6 +268,41 @@ export function ExperimentsView({
           </Grid>
         )}
       </Panel>
+      {activeManifest?.prompt_templates &&
+        Object.keys(activeManifest.prompt_templates).length > 0 && (
+          <Panel
+            title="Archived Prompt Templates (Read-Only)"
+            actions={
+              <Row gap="1">
+                <Button
+                  size="xs"
+                  variant={frozenPromptTab === "system" ? "primary" : "secondary"}
+                  onClick={() => setFrozenPromptTab("system")}
+                >
+                  system.md
+                </Button>
+                <Button
+                  size="xs"
+                  variant={frozenPromptTab === "tick" ? "primary" : "secondary"}
+                  onClick={() => setFrozenPromptTab("tick")}
+                >
+                  tick.md
+                </Button>
+              </Row>
+            }
+          >
+            <Stack gap="2">
+              <Caption mono>
+                prompt_id={activeManifest.prompt_id ?? "p0"} · version=
+                {activeManifest.prompt_version ?? "—"} · bundle_hash=
+                {activeManifest.prompt_hashes?.bundle ?? "—"}
+              </Caption>
+              <Code block className="max-h-56 overflow-auto">
+                {activeManifest.prompt_templates[frozenPromptTab] ?? ""}
+              </Code>
+            </Stack>
+          </Panel>
+        )}
     </Stack>
   );
 }

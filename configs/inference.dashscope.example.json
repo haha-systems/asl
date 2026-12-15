@@ -1,0 +1,19 @@
+{
+  "description": "Alibaba / DashScope configuration for Qwen 3.8 Flash with bounded reasoning (never store API keys in git)",
+  "backend_type": "openai_compatible",
+  "provider": "dashscope",
+  "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  "model_id": "qwen3.8-flash",
+  "native_structured_output": true,
+  "api_key": null,
+  "timeout_s": 120.0,
+  "sampling": {
+    "temperature": 0.2,
+    "top_p": 0.95,
+    "max_tokens": 1024,
+    "max_completion_tokens": 4096,
+    "reasoning_enabled": true,
+    "reasoning_budget_tokens": 2048,
+    "seed": 42
+  }
+}

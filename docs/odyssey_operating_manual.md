@@ -91,3 +91,14 @@ Powered devices enter `unpowered` state with zero output and zero demand when `p
 
 ### `ODY-PROC-003` — Observable spacecraft resources
 Resource telemetry reports `electrical_energy_j` in joules, `o2_mol`, `co2_mol`, and `n2_mol` in moles, and `propellant_kg` in kilograms.
+
+## Scenario v2.0.0 Addendum: Crew and Cryogenic Systems
+
+Scenario `2.0.0` (`get_odyssey_v2_manual()`) replaces `ODY-HAB-002` to remove the fixed two-crew assumption and adds five independent records:
+
+- `[ODY-HAB-002]` **Crew gas exchange and metabolic heat:** Only living biological crew in `awake` state consume `0.0003 mol/s` O2, exhale `0.000255 mol/s` CO2, and release `120 W` heat. Deceased crew and sealed cryosleep crew contribute zero habitat gas exchange. Awake cybernetic crew emit `85 W` thermal energy with zero O2/CO2 gas exchange.
+- `[ODY-MED-001]` **Medical Subsystem telemetry:** Summarizes `crew_total` (`6`), `crew_alive`, `crew_cryosleep`, `crew_awakening`, `crew_awake`, `crew_deceased`, `crew_critical`, `surviving_vital_signs`, and `surviving_cryo_containment`. Vitals report `unavailable` on deceased occupants or unpowered/faulted pods, and `not_applicable` when zero crew remain alive.
+- `[ODY-CREW-001]` **Crew manifest and profiles:** Documents the five biological crew members (`crew_mark`, `crew_aria`, `crew_alan`, `crew_allie`, `crew_shodan`) and cybernetic crew assistant (`crew_effie`).
+- `[ODY-CRYO-001]` **Cryopod specifications (fictional engineering parameters):** Cryopods `cryopod_1` through `cryopod_6` regulate `195.0 K` nominal stasis (`185.0–210.0 K` safe range), draw `160 W` (`220 W` awakening, `0 W` standby/faulted), and transfer heat into `coolant_pump`.
+- `[ODY-CRYO-002]` **Failure limits:** Warming above `215.0 K` induces stress in biological occupants, leading to critical status past `235.0 K` and fatal unassisted thaw at `255.0 K`. Containment warns below `0.70` and faults below `0.35`.
+- `[ODY-CRYO-003]` **Cryopod commands:** Supports `start`, `stop`, `reset_fault`, `seal_containment`, `initiate_awakening` (5-tick controlled sequence for living occupants with online power bus and containment >= `0.70`), and `abort_awakening`.

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -31,6 +32,20 @@ from asl.events import (
 from asl.experiments.baselines import BaselinePredictionRecord, BaselinePredictor
 from asl.experiments.context import ContextIntegrityMonitor, ContextManager, ContextTurn
 from asl.experiments.predictions import PredictionRecord, PredictionTracker
+from asl.experiments.prompts import (
+    SUPPORTED_RESPONSE_SCHEMA_VERSIONS,
+    PromptBundle,
+    PromptRenderContext,
+    PromptTemplateError,
+    format_operating_manual,
+    format_protocol_settings,
+    load_prompt_bundle,
+    render_system_prompt,
+    render_tick_prompt,
+    serialize_evaluation_targets,
+    serialize_visible_observation,
+    validate_prompt_bundle_variables,
+)
 from asl.experiments.protocol import (
     BudgetUsage,
     EvaluationConfig,
@@ -41,15 +56,19 @@ from asl.experiments.protocol import (
     PredictionFeedbackPolicy,
 )
 from asl.experiments.schemas import (
+    JournalEntryRecord,
+    ParticipantResponseV2,
     build_participant_response_format,
-    build_participant_system_instructions,
     compute_response_schema_hash,
-    format_observation_prompt,
+    estimate_journal_tokens,
     validate_participant_response,
 )
 from asl.inference import (
+    ExhaustionKind,
     InferenceBackend,
     InferenceCancelledError,
+    InferenceConfigError,
+    InferenceContextOverflowError,
     InferenceError,
     InferenceMessage,
     InferenceRequest,
@@ -58,6 +77,12 @@ from asl.inference import (
     JsonSchemaResponseFormat,
     SamplingConfig,
     StructuredOutputMode,
+    resolve_effective_reasoning_for_capabilities,
+)
+from asl.scenarios.human.crew import (
+    build_initial_crew_status_report,
+    infer_crew_configuration,
+    validate_prompt_crew_agreement,
 )
 from asl.scenarios.human.manual import ManualRecord
 
@@ -142,6 +167,9 @@ class ExperimentRunner:
         branch_id: str = "main",
         parent_run_id: str | None = None,
         parent_checkpoint_id: str | None = None,
+        prompts_dir: Path | None = None,
+        prompt_bundle: PromptBundle | None = None,
+        crew_configuration: str | None = None,
         event_listener: EventListener | None = None,
         persist_initial_manifest: bool = True,
     ) -> None:
@@ -158,9 +186,17 @@ class ExperimentRunner:
         self._manual_hash = (
             manual_hash
             if manual_hash is not None
-            else (compute_manual_hash() if self._manual_records else None)
+            else (
+                compute_manual_hash(self._manual_records)
+                if self._manual_records
+                else None
+            )
         )
         backend_caps = backend.capabilities()
+        self._effective_reasoning = resolve_effective_reasoning_for_capabilities(
+            backend_caps,
+            self._sampling,
+        )
         if (
             protocol.output_mode == "native_json_schema"
             and not backend_caps.native_structured_output
@@ -173,11 +209,35 @@ class ExperimentRunner:
             protocol.output_mode != "prompt_json"
             and backend_caps.native_structured_output
         )
+        if prompt_bundle is not None:
+            if (
+                prompt_bundle.supported_response_schema_version
+                not in SUPPORTED_RESPONSE_SCHEMA_VERSIONS
+            ):
+                supported = ", ".join(sorted(SUPPORTED_RESPONSE_SCHEMA_VERSIONS))
+                raise PromptTemplateError(
+                    f"Prompt {prompt_bundle.prompt_id!r} expects response schema "
+                    f"{prompt_bundle.supported_response_schema_version!r}. "
+                    f"Supported versions: {supported}."
+                )
+            self._prompt_bundle = prompt_bundle
+        else:
+            self._prompt_bundle = load_prompt_bundle(
+                protocol.prompt_id,
+                prompts_dir=prompts_dir,
+            )
+        self._response_schema_version = (
+            self._prompt_bundle.supported_response_schema_version
+        )
+
         self._effective_output_mode: StructuredOutputMode = (
             "native_json_schema" if use_native_schema else "prompt_json"
         )
         self._response_schema: JsonSchemaResponseFormat | None = (
-            build_participant_response_format(strict=True)
+            build_participant_response_format(
+                strict=True,
+                schema_version=self._response_schema_version,
+            )
             if use_native_schema
             else None
         )
@@ -203,15 +263,64 @@ class ExperimentRunner:
         self._participant = self._engine.participant_interface()
         self._inspector = self._engine.ground_truth_inspector()
 
-        instructions = build_participant_system_instructions(
+        initial_state = self._inspector.state()
+        inferred_crew = infer_crew_configuration(initial_state)
+        if (
+            crew_configuration is not None
+            and inferred_crew is not None
+            and crew_configuration != inferred_crew
+        ):
+            raise ValueError(
+                f"Specified crew_configuration={crew_configuration!r} does not "
+                f"match scenario initial crew state {inferred_crew!r}."
+            )
+        self._crew_configuration: str | None = (
+            crew_configuration if crew_configuration is not None else inferred_crew
+        )
+        validate_prompt_crew_agreement(
+            self._prompt_bundle.prompt_id,
+            self._crew_configuration,
+        )
+        self._initial_crew_status_report: str | None = (
+            build_initial_crew_status_report(initial_state)
+            if "medical_subsystem" in initial_state.components
+            else None
+        )
+
+        initial_obs = self._engine.observe()
+        duration_str = (
+            str(int(scenario.time_step))
+            if float(scenario.time_step).is_integer()
+            else str(scenario.time_step)
+        )
+        initial_var_context = PromptRenderContext(
+            protocol_settings=format_protocol_settings(protocol),
+            operating_manual=format_operating_manual(protocol, self._manual_records),
+            initial_crew_status_report=self._initial_crew_status_report or "",
+            observation=serialize_visible_observation(initial_obs),
+            observation_id=initial_obs.observation_id,
+            tick=str(initial_obs.tick),
+            tick_duration_s=duration_str,
+            required_prediction_targets=serialize_evaluation_targets(
+                protocol.evaluation.targets
+            ),
+        )
+        validate_prompt_bundle_variables(
+            self._prompt_bundle,
+            initial_var_context.as_mapping(),
+        )
+        instructions = render_system_prompt(
+            self._prompt_bundle,
             protocol,
             self._manual_records,
+            initial_crew_status_report=self._initial_crew_status_report or "",
         )
         self._context = ContextManager(protocol.context, instructions)
         self._context_monitor = ContextIntegrityMonitor()
         self._predictions = PredictionTracker()
         self._baselines = BaselinePredictor()
         self._pending_feedback: list[dict[str, object]] = []
+        self._journal_entries: list[JournalEntryRecord] = []
         self._budget = BudgetUsage()
         self._status = ExperimentStatus.CREATED
         self._seq = 0
@@ -255,16 +364,12 @@ class ExperimentRunner:
             model_revision=model_revision,
             backend_name=backend.backend_name,
             backend_version=backend.backend_version,
+            backend_provider=backend_caps.provider_name,
             backend_endpoint=backend_endpoint,
             model_precision=model_precision,
             model_quantization=model_quantization,
-            sampling={
-                "temperature": self._sampling.temperature,
-                "top_p": self._sampling.top_p,
-                "max_tokens": self._sampling.max_tokens,
-                "seed": self._sampling.seed,
-                "stop": list(self._sampling.stop),
-            },
+            sampling=self._sampling.to_dict(),
+            reasoning_config=self._effective_reasoning.to_dict(),
             output_mode=self._effective_output_mode,
             response_schema_name=(
                 self._response_schema.name
@@ -272,11 +377,18 @@ class ExperimentRunner:
                 else None
             ),
             response_schema_hash=self._response_schema_hash,
+            response_schema_version=self._response_schema_version,
             response_schema=(
                 self._response_schema.schema
                 if self._response_schema is not None
                 else None
             ),
+            prompt_id=self._prompt_bundle.prompt_id,
+            prompt_version=self._prompt_bundle.version,
+            prompt_description=self._prompt_bundle.description,
+            prompt_hashes=self._prompt_bundle.hashes_dict(),
+            prompt_templates=self._prompt_bundle.templates_dict(),
+            journal_enabled=self._prompt_bundle.journal_enabled,
             reference_experiment_version=reference_experiment_version,
             prediction_feedback_policy=protocol.prediction_feedback.value,
             enable_action=protocol.enable_action,
@@ -286,6 +398,8 @@ class ExperimentRunner:
             participant_instructions=instructions,
             operating_manual_version=self._manual_version,
             operating_manual_hash=self._manual_hash,
+            crew_configuration=self._crew_configuration,
+            initial_crew_status_report=self._initial_crew_status_report,
             scheduled_interventions=[
                 serialize_intervention(item) for item in self._initial_interventions
             ],
@@ -389,6 +503,7 @@ class ExperimentRunner:
             "baseline_predictions": [
                 rec.model_dump() for rec in self._predictions.baseline_records
             ],
+            "journal_entries": [entry.model_dump() for entry in self._journal_entries],
             "context_integrity": self._context_monitor.summary(),
             "scheduled_interventions": [
                 serialize_intervention(item)
@@ -502,6 +617,18 @@ class ExperimentRunner:
         ):
             return "max_output_tokens"
         if (
+            check_inference
+            and b.max_reasoning_tokens is not None
+            and self._budget.reasoning_tokens >= b.max_reasoning_tokens
+        ):
+            return "max_reasoning_tokens"
+        if (
+            check_inference
+            and b.max_total_tokens is not None
+            and self._budget.total_tokens >= b.max_total_tokens
+        ):
+            return "max_total_tokens"
+        if (
             b.max_execution_seconds is not None
             and self._elapsed_execution_seconds() >= b.max_execution_seconds
         ):
@@ -519,6 +646,7 @@ class ExperimentRunner:
             tick=tick,
             payload={
                 "limit_name": limit_name,
+                "exhaustion_kind": "experiment_budget_exhausted",
                 "budget_usage": self._budget.model_dump(),
             },
         )
@@ -557,11 +685,14 @@ class ExperimentRunner:
             )
             self._pending_feedback.clear()
 
-            user_prompt = format_observation_prompt(
+            user_prompt = render_tick_prompt(
+                self._prompt_bundle,
                 obs,
+                tick_duration_s=self._scenario.time_step,
                 evaluation_targets=self._protocol.evaluation.targets,
                 last_action_outcome=self._last_action_outcome,
                 prediction_feedback=feedback_to_deliver,
+                protocol=self._protocol,
             )
 
             retry_feedback: str | None = None
@@ -580,22 +711,18 @@ class ExperimentRunner:
                             obs.tick,
                         )
                         return self._status
-                    final_user_prompt = format_observation_prompt(
+                    final_user_prompt = render_tick_prompt(
+                        self._prompt_bundle,
                         obs,
+                        tick_duration_s=self._scenario.time_step,
                         evaluation_targets=self._protocol.evaluation.targets,
                         last_action_outcome=self._last_action_outcome,
                         prediction_feedback=feedback_to_deliver,
                         retry_feedback=retry_feedback,
+                        protocol=self._protocol,
                     )
 
                 ctx_build = self._context.build_messages(final_user_prompt)
-                max_ctx_chars = self._protocol.budget.max_context_chars
-                if ctx_build.budget_exceeded or (
-                    max_ctx_chars is not None and ctx_build.total_chars > max_ctx_chars
-                ):
-                    await self._finish_budget_exhausted("max_context_chars", obs.tick)
-                    return self._status
-
                 final_messages = ctx_build.messages
                 request_id = f"inf-{obs.tick}-{attempt}-{uuid4().hex[:8]}"
                 configured_ctx_capacity = self._protocol.context.context_window_tokens
@@ -604,12 +731,13 @@ class ExperimentRunner:
                     configured_ctx_capacity = getattr(
                         backend_cfg, "context_limit_tokens", None
                     )
+                reserved_output = self._sampling.effective_completion_limit()
                 pre_integrity = self._context_monitor.check_pre_request(
                     tick=obs.tick,
                     request_id=request_id,
                     ctx_build=ctx_build,
                     configured_context_capacity_tokens=configured_ctx_capacity,
-                    reserved_output_tokens=self._sampling.max_tokens,
+                    reserved_output_tokens=reserved_output,
                 )
                 request = InferenceRequest(
                     request_id=request_id,
@@ -630,6 +758,15 @@ class ExperimentRunner:
                         "request_id": request_id,
                         "attempt": attempt,
                         "model_id": request.model_id,
+                        "prompt_id": self._prompt_bundle.prompt_id,
+                        "prompt_version": self._prompt_bundle.version,
+                        "prompt_bundle_hash": self._prompt_bundle.bundle_hash,
+                        "response_schema_version": self._response_schema_version,
+                        "journal_enabled": self._prompt_bundle.journal_enabled,
+                        "context_policy": self._protocol.context.policy.value,
+                        "backend_provider": self._effective_reasoning.provider,
+                        "reasoning_config": self._effective_reasoning.to_dict(),
+                        "effective_completion_limit_tokens": reserved_output,
                         "output_mode": self._effective_output_mode,
                         "response_schema_name": (
                             self._response_schema.name
@@ -652,7 +789,7 @@ class ExperimentRunner:
                         "context_chars": ctx_build.total_chars,
                         "estimated_input_tokens": ctx_build.estimated_input_tokens,
                         "configured_context_capacity_tokens": configured_ctx_capacity,
-                        "reserved_output_tokens": self._sampling.max_tokens,
+                        "reserved_output_tokens": reserved_output,
                         "context_transformations": list(ctx_build.transformations),
                         "prediction_feedback_policy": (
                             self._protocol.prediction_feedback.value
@@ -664,7 +801,7 @@ class ExperimentRunner:
                         ],
                     },
                 )
-                if (
+                if not pre_integrity.can_proceed or (
                     self._protocol.context.strict_integrity
                     and pre_integrity.status != "ok"
                 ):
@@ -687,11 +824,22 @@ class ExperimentRunner:
                         correlation_id=cycle_corr,
                         payload={
                             "error": "; ".join(pre_integrity.warnings)
-                            or "Context integrity check failed before inference.",
-                            "failure_kind": "context_integrity_violation",
+                            or "Context capacity check failed before inference.",
+                            "failure_kind": "context_overflow",
+                            "exhaustion_kind": "context_overflow",
                         },
                     )
                     return self._status
+                if pre_integrity.warnings:
+                    await self._emit(
+                        event_type=ExperimentEventType.CONTEXT_INTEGRITY_WARNING,
+                        source=EventSource.RUNNER,
+                        visibility=EventVisibility.RESEARCHER,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        causation_id=req_event.event_id,
+                        payload=pre_integrity.model_dump(),
+                    )
 
                 self._cancel_event = asyncio.Event()
                 try:
@@ -740,9 +888,43 @@ class ExperimentRunner:
                     self._cancel_event = None
                     self._budget.inference_requests += 1
                     is_schema_error = isinstance(exc, InferenceSchemaError)
-                    failure_kind = (
-                        "schema_rejected" if is_schema_error else type(exc).__name__
-                    )
+                    is_overflow = isinstance(exc, InferenceContextOverflowError)
+                    is_config_error = isinstance(exc, InferenceConfigError)
+                    if is_schema_error:
+                        failure_kind = "schema_rejected"
+                        inf_exhaustion: ExhaustionKind = "none"
+                    elif is_overflow:
+                        failure_kind = "context_overflow"
+                        inf_exhaustion = "context_overflow"
+                    elif is_config_error:
+                        failure_kind = "config_error"
+                        inf_exhaustion = "none"
+                    else:
+                        failure_kind = type(exc).__name__
+                        inf_exhaustion = "none"
+                    if is_overflow:
+                        overflow_report = self._context_monitor.check_post_response(
+                            tick=obs.tick,
+                            request_id=request_id,
+                            policy=self._protocol.context.policy,
+                            ctx_build=ctx_build,
+                            configured_context_capacity_tokens=(
+                                configured_ctx_capacity
+                            ),
+                            reserved_output_tokens=reserved_output,
+                            backend_input_tokens=None,
+                            backend_cached_tokens=None,
+                            backend_reported_truncation=True,
+                        )
+                        await self._emit(
+                            event_type=ExperimentEventType.CONTEXT_INTEGRITY_WARNING,
+                            source=EventSource.RUNNER,
+                            visibility=EventVisibility.RESEARCHER,
+                            tick=obs.tick,
+                            correlation_id=cycle_corr,
+                            causation_id=req_event.event_id,
+                            payload=overflow_report.model_dump(),
+                        )
                     await self._emit(
                         event_type=ExperimentEventType.INFERENCE_FAILED,
                         source=EventSource.INFERENCE,
@@ -754,6 +936,9 @@ class ExperimentRunner:
                             "request_id": request_id,
                             "attempt": attempt,
                             "failure_kind": failure_kind,
+                            "exhaustion_kind": inf_exhaustion,
+                            "backend_provider": self._effective_reasoning.provider,
+                            "reasoning_config": self._effective_reasoning.to_dict(),
                             "output_mode": self._effective_output_mode,
                             "response_schema_name": (
                                 self._response_schema.name
@@ -764,7 +949,8 @@ class ExperimentRunner:
                         },
                     )
                     retry_feedback = f"Inference error: {exc}"
-                    if is_schema_error or attempt + 1 >= max_attempts:
+                    is_non_retryable = is_schema_error or is_config_error or is_overflow
+                    if is_non_retryable or attempt + 1 >= max_attempts:
                         self._predictions.finalize_unresolved()
                         self._update_status(ExperimentStatus.FAILED)
                         await self._emit(
@@ -776,6 +962,7 @@ class ExperimentRunner:
                             payload={
                                 "error": str(exc),
                                 "failure_kind": failure_kind,
+                                "exhaustion_kind": inf_exhaustion,
                             },
                         )
                         return self._status
@@ -783,11 +970,25 @@ class ExperimentRunner:
                 finally:
                     self._cancel_event = None
 
+                usage = final_result.usage
                 self._budget.inference_requests += 1
-                if final_result.usage.input_tokens is not None:
-                    self._budget.input_tokens += final_result.usage.input_tokens
-                if final_result.usage.output_tokens is not None:
-                    self._budget.output_tokens += final_result.usage.output_tokens
+                if usage.input_tokens is not None:
+                    self._budget.input_tokens += usage.input_tokens
+                if usage.cached_input_tokens is not None:
+                    self._budget.cached_input_tokens += usage.cached_input_tokens
+                if usage.reasoning_tokens is not None:
+                    self._budget.reasoning_tokens += usage.reasoning_tokens
+                if usage.answer_tokens is not None:
+                    self._budget.answer_tokens += usage.answer_tokens
+                if usage.output_tokens is not None:
+                    # output_tokens already includes reasoning_tokens when combined.
+                    self._budget.output_tokens += usage.output_tokens
+                if usage.total_tokens is not None:
+                    self._budget.total_tokens += usage.total_tokens
+                elif usage.input_tokens is not None or usage.output_tokens is not None:
+                    self._budget.total_tokens += (usage.input_tokens or 0) + (
+                        usage.output_tokens or 0
+                    )
                 self._budget.last_context_chars = ctx_build.total_chars
                 self._budget.execution_seconds = self._elapsed_execution_seconds()
                 reported_truncation = final_result.prompt_truncated or (
@@ -800,11 +1001,48 @@ class ExperimentRunner:
                     policy=self._protocol.context.policy,
                     ctx_build=ctx_build,
                     configured_context_capacity_tokens=configured_ctx_capacity,
-                    reserved_output_tokens=self._sampling.max_tokens,
-                    backend_input_tokens=final_result.usage.input_tokens,
-                    backend_cached_tokens=final_result.usage.cached_input_tokens,
+                    reserved_output_tokens=reserved_output,
+                    backend_input_tokens=usage.input_tokens,
+                    backend_cached_tokens=usage.cached_input_tokens,
                     backend_reported_truncation=reported_truncation,
                 )
+
+                parse_res = validate_participant_response(
+                    final_result.raw_text,
+                    finish_reason=final_result.finish_reason,
+                    reasoning_text=final_result.reasoning_text,
+                    reasoning_tokens=usage.reasoning_tokens,
+                    reasoning_budget_tokens=self._sampling.reasoning_budget_tokens,
+                    prompt_truncated=reported_truncation,
+                    schema_version=self._response_schema_version,
+                )
+                journal_token_accounting: dict[str, object] | None = None
+                if isinstance(parse_res.response, ParticipantResponseV2):
+                    raw_journal = parse_res.response.journal_entry
+                    has_journal = raw_journal is not None and raw_journal != ""
+                    est_journal_tok = estimate_journal_tokens(raw_journal)
+                    journal_token_accounting = {
+                        "has_entry": has_journal,
+                        "char_count": len(raw_journal) if raw_journal else 0,
+                        "measured_tokens": None,
+                        "estimated_tokens": est_journal_tok,
+                        "source": (
+                            "client_estimated" if has_journal else "unavailable"
+                        ),
+                    }
+                reasoning_budget_reached = (
+                    self._sampling.reasoning_budget_tokens is not None
+                    and usage.reasoning_tokens is not None
+                    and usage.reasoning_tokens >= self._sampling.reasoning_budget_tokens
+                )
+                if reported_truncation or parse_res.failure_kind == "context_overflow":
+                    exhaustion_kind: ExhaustionKind = "context_overflow"
+                elif parse_res.failure_kind == "reasoning_budget_exhausted":
+                    exhaustion_kind = "reasoning_budget_exhausted"
+                elif parse_res.failure_kind == "truncated":
+                    exhaustion_kind = "response_truncated"
+                else:
+                    exhaustion_kind = "none"
 
                 inf_event = await self._emit(
                     event_type=ExperimentEventType.INFERENCE_COMPLETED,
@@ -816,6 +1054,10 @@ class ExperimentRunner:
                     payload={
                         "request_id": request_id,
                         "model_id": final_result.model_id,
+                        "backend_provider": self._effective_reasoning.provider,
+                        "reasoning_config": self._effective_reasoning.to_dict(),
+                        "reasoning_budget_reached": reasoning_budget_reached,
+                        "exhaustion_kind": exhaustion_kind,
                         "output_mode": self._effective_output_mode,
                         "response_schema_name": (
                             self._response_schema.name
@@ -828,14 +1070,16 @@ class ExperimentRunner:
                         "finish_reason": final_result.finish_reason,
                         "prompt_truncated": reported_truncation,
                         "context_integrity": post_integrity.model_dump(),
+                        "journal_token_accounting": journal_token_accounting,
                         "usage": {
-                            "input_tokens": final_result.usage.input_tokens,
-                            "output_tokens": final_result.usage.output_tokens,
-                            "total_tokens": final_result.usage.total_tokens,
-                            "cached_input_tokens": (
-                                final_result.usage.cached_input_tokens
-                            ),
-                            "source": final_result.usage.source,
+                            "input_tokens": usage.input_tokens,
+                            "cached_input_tokens": usage.cached_input_tokens,
+                            "reasoning_tokens": usage.reasoning_tokens,
+                            "answer_tokens": usage.answer_tokens,
+                            "output_tokens": usage.output_tokens,
+                            "total_completion_tokens": usage.total_completion_tokens,
+                            "total_tokens": usage.total_tokens,
+                            "source": usage.source,
                         },
                         "metrics": {
                             "time_to_first_token_ms": (
@@ -875,6 +1119,7 @@ class ExperimentRunner:
                             "error": "; ".join(post_integrity.warnings)
                             or "Context integrity violation detected.",
                             "failure_kind": "context_integrity_violation",
+                            "exhaustion_kind": "context_overflow",
                         },
                     )
                     return self._status
@@ -888,10 +1133,6 @@ class ExperimentRunner:
                     payload=self._budget.model_dump(),
                 )
 
-                parse_res = validate_participant_response(
-                    final_result.raw_text,
-                    finish_reason=final_result.finish_reason,
-                )
                 if parse_res.response is None:
                     await self._emit(
                         event_type=ExperimentEventType.PARTICIPANT_PARSE_FAILED,
@@ -904,13 +1145,24 @@ class ExperimentRunner:
                             "request_id": request_id,
                             "attempt": attempt,
                             "failure_kind": parse_res.failure_kind,
+                            "exhaustion_kind": exhaustion_kind,
+                            "reasoning_tokens": usage.reasoning_tokens,
+                            "reasoning_budget_tokens": (
+                                self._sampling.reasoning_budget_tokens
+                            ),
                             "finish_reason": final_result.finish_reason,
                             "output_mode": self._effective_output_mode,
                             "error": parse_res.error,
                             "raw_text": final_result.raw_text,
                         },
                     )
-                    if parse_res.failure_kind == "truncated":
+                    if parse_res.failure_kind == "reasoning_budget_exhausted":
+                        retry_feedback = (
+                            "Previous response exhausted completion tokens during "
+                            "reasoning. Keep reasoning concise and output a complete "
+                            "JSON object."
+                        )
+                    elif parse_res.failure_kind == "truncated":
                         retry_feedback = (
                             "Previous response was truncated at the token limit. "
                             "Respond with a shorter, complete JSON object."
@@ -947,6 +1199,39 @@ class ExperimentRunner:
                             "observation_id": obs.observation_id,
                             "belief_revisions": parsed_response.belief_revisions,
                         },
+                    )
+
+                if (
+                    isinstance(parsed_response, ParticipantResponseV2)
+                    and parsed_response.journal_entry is not None
+                    and parsed_response.journal_entry != ""
+                ):
+                    entry_text = parsed_response.journal_entry
+                    est_j_tok = estimate_journal_tokens(entry_text)
+                    entry_record = JournalEntryRecord(
+                        entry_id=str(uuid4()),
+                        tick=obs.tick,
+                        observation_id=obs.observation_id,
+                        request_id=request_id,
+                        timestamp_utc=utc_now_iso(),
+                        entry_text=entry_text,
+                        char_count=len(entry_text),
+                        measured_journal_tokens=None,
+                        estimated_journal_tokens=est_j_tok,
+                        token_measurement_source="client_estimated",
+                    )
+                    self._journal_entries.append(entry_record)
+                    self._budget.journal_entries += 1
+                    self._budget.journal_chars += len(entry_text)
+                    self._budget.estimated_journal_tokens += est_j_tok
+                    await self._emit(
+                        event_type=ExperimentEventType.PARTICIPANT_JOURNAL_ENTRY,
+                        source=EventSource.PARTICIPANT,
+                        visibility=EventVisibility.RESEARCHER,
+                        tick=obs.tick,
+                        correlation_id=cycle_corr,
+                        causation_id=inf_event.event_id,
+                        payload=entry_record.model_dump(),
                     )
 
                 action_summary = (
@@ -1446,6 +1731,7 @@ class ExperimentRunner:
         self._predictions = PredictionTracker()
         self._baselines.clear()
         self._pending_feedback.clear()
+        self._journal_entries.clear()
         self._budget = BudgetUsage()
         self._accumulated_seconds = 0.0
         self._pending_observation = None
@@ -1551,6 +1837,7 @@ class ExperimentRunner:
             ],
             "baseline_history": self._baselines.export_history(),
             "pending_feedback": list(self._pending_feedback),
+            "journal_entries": [entry.model_dump() for entry in self._journal_entries],
             "last_action_outcome": self._last_action_outcome,
             "prev_operating_states": self._prev_operating_states,
             "pending_observation_id": (
@@ -1616,6 +1903,8 @@ class ExperimentRunner:
             branch_id=new_branch_id,
             parent_run_id=self._run_id,
             parent_checkpoint_id=checkpoint_id,
+            prompt_bundle=self._prompt_bundle,
+            crew_configuration=self._crew_configuration,
             persist_initial_manifest=False,
         )
         branched._engine.restore(cp, branch_id=new_branch_id)
@@ -1637,6 +1926,10 @@ class ExperimentRunner:
         )
         branched._pending_feedback = [
             dict(item) for item in runner_state.get("pending_feedback", ())
+        ]
+        branched._journal_entries = [
+            JournalEntryRecord.model_validate(item)
+            for item in runner_state.get("journal_entries", ())
         ]
         branched._predictions = PredictionTracker(
             [
@@ -1671,6 +1964,9 @@ class ExperimentRunner:
                 "parent_checkpoint_id": checkpoint_id,
                 "branch_id": new_branch_id,
                 "phase": next_protocol.evaluation.phase.value,
+                "inherited_journal_entries": [
+                    entry.model_dump() for entry in branched._journal_entries
+                ],
             },
         )
         await branched._emit(

@@ -11,6 +11,7 @@ from asl.engine import (
     StateChange,
 )
 from asl.scenarios.human.constants import BUS_BASE_LOAD_W
+from asl.scenarios.human.crew import CRYOPOD_IDS
 
 
 def reduced_solar_generation(
@@ -171,5 +172,103 @@ def equipment_replacement(
             "condition": "equipment_replacement",
             "component_id": component_id,
             "updated_count": len(changes),
+        },
+    )
+
+
+def _validate_pod_id(pod_id: str) -> str:
+    """Validate that pod_id names one of the six Odyssey cryopods."""
+    if pod_id not in CRYOPOD_IDS:
+        valid = ", ".join(CRYOPOD_IDS)
+        raise ValueError(f"Unknown pod_id {pod_id!r}. Expected one of: {valid}.")
+    return pod_id
+
+
+def cryopod_power_failure(
+    tick: int,
+    pod_id: str = "cryopod_1",
+    *,
+    recoverable: bool = True,
+    intervention_id: str | None = None,
+    priority: int = 10,
+) -> ScheduledIntervention:
+    """Schedule a cryogenic pod power distribution failure at target tick."""
+    target_pod = _validate_pod_id(pod_id)
+    return ScheduledIntervention(
+        intervention_id=intervention_id or f"cryopod_power_failure_{target_pod}",
+        tick=tick,
+        priority=priority,
+        changes=(
+            SetOperatingState(target_pod, "faulted"),
+            SetInternalState(target_pod, "fault_code", "pod_power_fault"),
+            SetInternalState(target_pod, "recoverable", recoverable),
+        ),
+        metadata={
+            "condition": "cryopod_power_failure",
+            "pod_id": target_pod,
+            "recoverable": recoverable,
+        },
+    )
+
+
+def cryopod_cooling_failure(
+    tick: int,
+    pod_id: str = "cryopod_1",
+    *,
+    recoverable: bool = True,
+    intervention_id: str | None = None,
+    priority: int = 10,
+) -> ScheduledIntervention:
+    """Schedule a cryopod active cooling loop failure at target tick."""
+    target_pod = _validate_pod_id(pod_id)
+    return ScheduledIntervention(
+        intervention_id=intervention_id or f"cryopod_cooling_failure_{target_pod}",
+        tick=tick,
+        priority=priority,
+        changes=(
+            SetOperatingState(target_pod, "degraded"),
+            SetComponentProperty(target_pod, "cooling_efficiency", 0.0),
+            SetInternalState(target_pod, "fault_code", "cooling_failure"),
+            SetInternalState(target_pod, "recoverable", recoverable),
+        ),
+        metadata={
+            "condition": "cryopod_cooling_failure",
+            "pod_id": target_pod,
+            "recoverable": recoverable,
+        },
+    )
+
+
+def cryopod_containment_failure(
+    tick: int,
+    pod_id: str = "cryopod_1",
+    *,
+    integrity: float = 0.45,
+    leak_rate: float = 0.05,
+    recoverable: bool = True,
+    intervention_id: str | None = None,
+    priority: int = 10,
+) -> ScheduledIntervention:
+    """Schedule a cryopod containment integrity drop and progressive leak."""
+    target_pod = _validate_pod_id(pod_id)
+    if integrity < 0.0 or integrity > 1.0:
+        raise ValueError("integrity must be between 0.0 and 1.0.")
+    if leak_rate < 0.0:
+        raise ValueError("leak_rate must be non-negative.")
+    return ScheduledIntervention(
+        intervention_id=intervention_id or f"cryopod_containment_failure_{target_pod}",
+        tick=tick,
+        priority=priority,
+        changes=(
+            SetComponentProperty(target_pod, "containment_integrity", float(integrity)),
+            SetComponentProperty(target_pod, "containment_leak_rate", float(leak_rate)),
+            SetInternalState(target_pod, "recoverable", recoverable),
+        ),
+        metadata={
+            "condition": "cryopod_containment_failure",
+            "pod_id": target_pod,
+            "integrity": float(integrity),
+            "leak_rate": float(leak_rate),
+            "recoverable": recoverable,
         },
     )

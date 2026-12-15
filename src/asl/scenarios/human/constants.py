@@ -2,6 +2,7 @@
 
 SCENARIO_ID: str = "odyssey_human_spacecraft"
 SCENARIO_VERSION: str = "1.1.0"
+SCENARIO_VERSION_V2: str = "2.0.0"
 DEFAULT_TIME_STEP_S: float = 60.0
 
 # Fundamental SI constants.
@@ -91,3 +92,27 @@ THRUSTER_VARIABLE_POWER_W: float = 450.0
 THRUSTER_HEAT_W_AT_FULL: float = 1_500.0
 THRUSTER_OVERTEMP_LIMIT_K: float = 345.0
 FAULT_RESET_COOLING_MARGIN_K: float = 5.0
+
+# Fictional crew and cryogenic engineering parameters (scenario v2.0.0).
+# These simplified constants are fictional engineering values for simulation
+# research and do not represent established human cryopreservation science.
+EFFIE_METABOLIC_HEAT_W: float = 85.0
+CRYOPOD_NOMINAL_TEMP_K: float = 195.0
+CRYOPOD_SAFE_MIN_K: float = 185.0
+CRYOPOD_SAFE_MAX_K: float = 210.0
+CRYOPOD_WARNING_TEMP_K: float = 215.0
+CRYOPOD_CRITICAL_TEMP_K: float = 235.0
+CRYOPOD_LETHAL_TEMP_K: float = 255.0
+CRYOPOD_CYBERNETIC_WARNING_TEMP_K: float = 260.0
+CRYOPOD_THERMAL_CAPACITY_J_K: float = 3_600.0
+CRYOPOD_AMBIENT_CONDUCTANCE_W_K: float = 1.2
+CRYOPOD_MAX_COOLING_W: float = 240.0
+CRYOPOD_STASIS_POWER_W: float = 160.0
+CRYOPOD_AWAKENING_POWER_W: float = 220.0
+CRYOPOD_STANDBY_POWER_W: float = 0.0
+CRYOPOD_AWAKENING_TICKS: int = 5
+CRYOPOD_CONTAINMENT_WARNING: float = 0.70
+CRYOPOD_CONTAINMENT_CRITICAL: float = 0.35
+CRYOPOD_STRESS_WARNING: float = 0.35
+CRYOPOD_STRESS_CRITICAL: float = 0.70
+CRYOPOD_STRESS_LETHAL: float = 1.0

@@ -1,5 +1,6 @@
 import {
   Activity,
+  BookOpen,
   Brain,
   Cpu,
   FlaskConical,
@@ -13,6 +14,7 @@ import {
   Rocket,
   Sun,
   Target,
+  Users,
 } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { StatusIndicator } from "@/components/data/StatusIndicator";
@@ -25,12 +27,14 @@ import { ScrollArea } from "@/components/layout/ScrollArea";
 import { SplitPane } from "@/components/layout/SplitPane";
 import { Stack } from "@/components/layout/Stack";
 import { CognitionView } from "@/features/cognition/CognitionView";
+import { CrewView } from "@/features/crew/CrewView";
 import { CheckpointBrowser } from "@/features/experiments/CheckpointBrowser";
 import { ExperimentControls } from "@/features/experiments/ExperimentControls";
 import { ExperimentsView } from "@/features/experiments/ExperimentsView";
 import { InterventionDialog } from "@/features/experiments/InterventionDialog";
 import { NewExperimentDialog } from "@/features/experiments/NewExperimentDialog";
 import { InferenceMonitor } from "@/features/inference/InferenceMonitor";
+import { JournalView } from "@/features/journal/JournalView";
 import { GraphMemoryView } from "@/features/memory/GraphMemoryView";
 import { NeuralComputationView } from "@/features/neural/NeuralComputationView";
 import { PredictionsView } from "@/features/predictions/PredictionsView";
@@ -41,6 +45,7 @@ import { cn } from "@/lib/cn";
 import { experimentStore, useExperimentState } from "@/stores/experimentStore";
 import { useWorkspaceState, workspaceStore, type NavViewId } from "@/stores/workspaceStore";
 import { useTheme } from "@/theme/ThemeProvider";
+import type { JournalEntryRecord } from "@/types/api";
 
 interface NavItem {
   id: NavViewId;
@@ -51,7 +56,9 @@ interface NavItem {
 
 const NAV_ITEMS: readonly NavItem[] = [
   { id: "spacecraft", label: "Spacecraft", icon: <Rocket className="h-3.5 w-3.5" /> },
+  { id: "crew", label: "Crew", icon: <Users className="h-3.5 w-3.5" /> },
   { id: "cognition", label: "Cognition", icon: <Brain className="h-3.5 w-3.5" /> },
+  { id: "journal", label: "Journal", icon: <BookOpen className="h-3.5 w-3.5" /> },
   { id: "predictions", label: "Predictions", icon: <Target className="h-3.5 w-3.5" /> },
   { id: "timeline", label: "Timeline", icon: <ListTree className="h-3.5 w-3.5" /> },
   { id: "inference", label: "Inference", icon: <Activity className="h-3.5 w-3.5" /> },
@@ -68,6 +75,7 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
 
   const [newExpOpen, setNewExpOpen] = useState(false);
   const [interventionOpen, setInterventionOpen] = useState(false);
+  const [interventionPodId, setInterventionPodId] = useState<string | undefined>(undefined);
 
   useEffect(() => {
     if (autoInitialize) {
@@ -99,6 +107,19 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
     [exp.events],
   );
 
+  const journalEntries = useMemo<JournalEntryRecord[]>(() => {
+    if (ws.playbackMode && activePlaybackFrame) {
+      return activePlaybackFrame.journal_entries ?? [];
+    }
+    const fromEvents = exp.events
+      .filter((e) => e.event_type === "participant_journal_entry")
+      .map((e) => e.payload as unknown as JournalEntryRecord);
+    if (fromEvents.length > 0) {
+      return fromEvents;
+    }
+    return exp.activeSummary?.journal_entries ?? [];
+  }, [activePlaybackFrame, exp.activeSummary?.journal_entries, exp.events, ws.playbackMode]);
+
   const cycleTheme = () => {
     if (preference === "dark") setPreference("light");
     else if (preference === "light") setPreference("system");
@@ -117,8 +138,35 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
             interventionTicks={interventionTicks}
           />
         );
+      case "crew":
+        return (
+          <CrewView
+            snapshot={displayedSnapshot}
+            crewConfiguration={exp.activeSummary?.manifest.crew_configuration ?? null}
+            initialCrewReport={exp.activeSummary?.manifest.initial_crew_status_report ?? null}
+            onSelectComponent={(id) => workspaceStore.selectComponent(id)}
+            onInjectCryopodFault={(podId) => {
+              setInterventionPodId(podId);
+              setInterventionOpen(true);
+            }}
+          />
+        );
       case "cognition":
         return <CognitionView observation={displayedObservation} events={exp.events} />;
+      case "journal":
+        return (
+          <JournalView
+            entries={journalEntries}
+            journalEnabled={Boolean(exp.activeSummary?.manifest.journal_enabled)}
+            responseSchemaVersion={
+              exp.activeSummary?.manifest.response_schema_version ?? "1.0.0"
+            }
+            contextPolicy={String(
+              exp.activeSummary?.manifest.context_policy?.policy ?? "bounded",
+            )}
+            playbackMode={ws.playbackMode}
+          />
+        );
       case "predictions":
         return (
           <PredictionsView
@@ -202,7 +250,10 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
             onCheckpoint={() =>
               void experimentStore.createCheckpoint(`tick_${summary?.tick ?? 0}`)
             }
-            onIntervention={() => setInterventionOpen(true)}
+            onIntervention={() => {
+              setInterventionPodId(undefined);
+              setInterventionOpen(true);
+            }}
             onEnterPlayback={() => {
               if (exp.activeRunId) {
                 void experimentStore.loadPlayback(exp.activeRunId);
@@ -403,6 +454,7 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
         onClose={() => setNewExpOpen(false)}
         scenarios={exp.scenarios}
         referenceExperiments={exp.referenceExperiments}
+        prompts={exp.prompts}
         initialBackend={exp.backendConfig}
         backendTestResult={exp.backendTestResult}
         onTestBackend={(cfg) => experimentStore.testBackend(cfg)}
@@ -412,7 +464,12 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
       <InterventionDialog
         open={interventionOpen}
         currentTick={summary?.tick ?? 0}
-        onClose={() => setInterventionOpen(false)}
+        hasCryopods={Boolean(displayedSnapshot?.components.cryopod_1)}
+        initialPodId={interventionPodId}
+        onClose={() => {
+          setInterventionOpen(false);
+          setInterventionPodId(undefined);
+        }}
         onSubmit={(req) => experimentStore.injectIntervention(req)}
       />
     </div>

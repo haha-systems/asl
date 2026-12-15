@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from asl.engine import (
@@ -14,29 +15,44 @@ from asl.engine import (
     SetResourceQuantity,
     StateChange,
 )
-from asl.events import ExperimentEvent, ExperimentPlayback, ExperimentStore
+from asl.events import (
+    ExperimentEvent,
+    ExperimentEventType,
+    ExperimentPlayback,
+    ExperimentStore,
+)
 from asl.experiments import (
     EvaluationConfig,
     ExperimentPhase,
     ExperimentProtocolConfig,
     ExperimentRunner,
     build_scripted_participant_backend,
+    default_prompts_dir,
     get_reference_experiment,
 )
 from asl.inference import (
     InferenceBackend,
+    InferenceConfigError,
     OpenAICompatibleBackend,
     OpenAICompatibleConfig,
+    ReasoningEffort,
     SamplingConfig,
 )
 from asl.scenarios.human import (
     SCENARIO_VERSION,
+    SCENARIO_VERSION_V2,
+    CrewConfiguration,
     atmospheric_leakage,
     battery_failure,
     build_odyssey_scenario,
+    build_odyssey_v2_scenario,
     coolant_pump_failure,
+    cryopod_containment_failure,
+    cryopod_cooling_failure,
+    cryopod_power_failure,
     equipment_replacement,
     get_odyssey_manual,
+    get_odyssey_v2_manual,
     increased_electrical_demand,
     oxygen_generator_failure,
     reduced_solar_generation,
@@ -64,7 +80,79 @@ def build_backend_from_payload(payload: BackendConfigPayload) -> InferenceBacken
             api_key=payload.api_key,
             timeout_s=payload.timeout_s,
             native_structured_output=payload.native_structured_output,
+            provider=payload.provider,
         )
+    )
+
+
+def _parse_optional_int(raw: object, field_name: str) -> int | None:
+    """Parse an optional non-boolean integer from a sampling payload."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise InferenceConfigError(f"{field_name} must be an integer, not boolean.")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float) and raw.is_integer():
+        return int(raw)
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except ValueError as exc:
+            raise InferenceConfigError(
+                f"{field_name} must be an integer, got {raw!r}."
+            ) from exc
+    raise InferenceConfigError(f"{field_name} must be an integer, got {raw!r}.")
+
+
+def _parse_optional_bool(raw: object, field_name: str) -> bool | None:
+    """Parse an optional boolean from a sampling payload."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        return raw
+    raise InferenceConfigError(f"{field_name} must be a boolean, got {raw!r}.")
+
+
+def _parse_sampling_config(raw: dict[str, Any]) -> SamplingConfig:
+    """Build and validate SamplingConfig from HTTP request sampling mapping."""
+    stop_raw = raw.get("stop")
+    stop_tuple = (
+        tuple(str(item) for item in stop_raw)
+        if isinstance(stop_raw, (list, tuple))
+        else ()
+    )
+    effort_raw = raw.get("reasoning_effort")
+    reasoning_effort: ReasoningEffort | None = None
+    if effort_raw is not None and effort_raw != "":
+        if not isinstance(effort_raw, str):
+            raise InferenceConfigError(
+                f"reasoning_effort must be a string, got {effort_raw!r}."
+            )
+        valid_efforts = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+        if effort_raw not in valid_efforts:
+            raise InferenceConfigError(f"Unsupported reasoning_effort {effort_raw!r}.")
+        reasoning_effort = effort_raw  # type: ignore[assignment]
+
+    return SamplingConfig(
+        temperature=float(raw.get("temperature", 0.2)),
+        top_p=float(raw.get("top_p", 0.95)),
+        max_tokens=int(raw.get("max_tokens", 1024)),
+        seed=_parse_optional_int(raw.get("seed"), "seed"),
+        stop=stop_tuple,
+        reasoning_enabled=_parse_optional_bool(
+            raw.get("reasoning_enabled"),
+            "reasoning_enabled",
+        ),
+        reasoning_budget_tokens=_parse_optional_int(
+            raw.get("reasoning_budget_tokens"),
+            "reasoning_budget_tokens",
+        ),
+        reasoning_effort=reasoning_effort,
+        max_completion_tokens=_parse_optional_int(
+            raw.get("max_completion_tokens"),
+            "max_completion_tokens",
+        ),
     )
 
 
@@ -159,6 +247,29 @@ def build_preset_intervention(
             dict(params["property_updates"]),
             intervention_id=f"{req.label}-{target_tick}",
         )
+    if preset == "cryopod_power_failure":
+        return cryopod_power_failure(
+            target_tick,
+            pod_id=str(params.get("pod_id", "cryopod_1")),
+            recoverable=bool(params.get("recoverable", True)),
+            intervention_id=f"{req.label}-{target_tick}",
+        )
+    if preset == "cryopod_cooling_failure":
+        return cryopod_cooling_failure(
+            target_tick,
+            pod_id=str(params.get("pod_id", "cryopod_1")),
+            recoverable=bool(params.get("recoverable", True)),
+            intervention_id=f"{req.label}-{target_tick}",
+        )
+    if preset == "cryopod_containment_failure":
+        return cryopod_containment_failure(
+            target_tick,
+            pod_id=str(params.get("pod_id", "cryopod_1")),
+            integrity=float(params.get("integrity", 0.45)),
+            leak_rate=float(params.get("leak_rate", 0.05)),
+            recoverable=bool(params.get("recoverable", True)),
+            intervention_id=f"{req.label}-{target_tick}",
+        )
     if not req.changes:
         raise ValueError("Intervention must provide a preset or changes.")
     changes = tuple(_parse_change(c) for c in req.changes)
@@ -174,9 +285,17 @@ def build_preset_intervention(
 class ExperimentManager:
     """Manages active experiment runners, persistence, and WebSocket subscribers."""
 
-    def __init__(self, store: ExperimentStore) -> None:
-        """Initialize manager around an ExperimentStore."""
+    def __init__(
+        self,
+        store: ExperimentStore,
+        *,
+        prompts_dir: Path | None = None,
+    ) -> None:
+        """Initialize manager around an ExperimentStore and optional prompts root."""
         self._store = store
+        self._prompts_dir = (
+            prompts_dir if prompts_dir is not None else default_prompts_dir()
+        )
         self._runners: dict[str, ExperimentRunner] = {}
         self._subscribers: dict[str, set[asyncio.Queue[ExperimentEvent]]] = defaultdict(
             set
@@ -186,6 +305,11 @@ class ExperimentManager:
     def store(self) -> ExperimentStore:
         """Return underlying ExperimentStore."""
         return self._store
+
+    @property
+    def prompts_dir(self) -> Path:
+        """Return configured versioned participant prompts directory."""
+        return self._prompts_dir
 
     async def shutdown(self) -> None:
         """Stop all active runners cleanly on server shutdown."""
@@ -224,8 +348,24 @@ class ExperimentManager:
         """Create and register a new ExperimentRunner from request config."""
         if req.scenario_id != "odyssey_human_spacecraft":
             raise ValueError(f"Unknown scenario_id {req.scenario_id!r}.")
-        scenario = build_odyssey_scenario()
-        manual_records = get_odyssey_manual()
+        use_v2 = (
+            req.scenario_version == SCENARIO_VERSION_V2
+            or req.crew_configuration is not None
+        )
+        effective_crew: CrewConfiguration | None = None
+        if use_v2:
+            effective_crew = (
+                req.crew_configuration
+                if req.crew_configuration is not None
+                else "all_alive"
+            )
+            scenario = build_odyssey_v2_scenario(crew_config=effective_crew)
+            manual_records = get_odyssey_v2_manual()
+            manual_version = SCENARIO_VERSION_V2
+        else:
+            scenario = build_odyssey_scenario()
+            manual_records = get_odyssey_manual()
+            manual_version = SCENARIO_VERSION
 
         ref_spec = (
             get_reference_experiment(req.reference_experiment_id)
@@ -256,12 +396,7 @@ class ExperimentManager:
             )
         backend = build_backend_from_payload(backend_payload)
 
-        sampling = SamplingConfig(
-            temperature=float(req.sampling.get("temperature", 0.2)),
-            top_p=float(req.sampling.get("top_p", 0.95)),
-            max_tokens=int(req.sampling.get("max_tokens", 1024)),
-            seed=req.sampling.get("seed"),
-        )
+        sampling = _parse_sampling_config(req.sampling)
         interventions = ref_spec.interventions if ref_spec is not None else ()
         if req.interventions:
             custom = [
@@ -288,7 +423,8 @@ class ExperimentManager:
             sampling=sampling,
             initial_interventions=interventions,
             manual_records=manual_records,
-            manual_version=SCENARIO_VERSION,
+            manual_version=manual_version,
+            crew_configuration=effective_crew,
             backend_endpoint=(
                 backend_payload.base_url
                 if backend_payload.backend_type == "openai_compatible"
@@ -298,6 +434,7 @@ class ExperimentManager:
             reference_experiment_version=(
                 ref_spec.experiment_version if ref_spec is not None else None
             ),
+            prompts_dir=self._prompts_dir,
             event_listener=self._broadcast_event,
         )
         self._runners[runner.run_id] = runner
@@ -364,6 +501,11 @@ class ExperimentManager:
         last_frame = playback.frames[-1] if playback.frames else None
         manifest_dict = manifest.model_dump()
         manifest_dict["is_active"] = False
+        budget_events = self._store.get_events(
+            run_id,
+            event_type=ExperimentEventType.BUDGET_CONSUMED.value,
+        )
+        reconstructed_budget = dict(budget_events[-1].payload) if budget_events else {}
         return {
             "manifest": manifest_dict,
             "status": manifest.completion_status,
@@ -375,12 +517,13 @@ class ExperimentManager:
                 if last_frame and last_frame.spacecraft_state
                 else 0.0
             ),
-            "budget_usage": {},
+            "budget_usage": reconstructed_budget,
             "spacecraft_state": last_frame.spacecraft_state if last_frame else None,
             "observation": last_frame.observation if last_frame else None,
             "predictions_summary": {},
             "predictions": last_frame.predictions if last_frame else [],
             "baseline_predictions": [],
+            "journal_entries": last_frame.journal_entries if last_frame else [],
             "context_integrity": {},
             "scheduled_interventions": manifest.scheduled_interventions,
             "checkpoints": list(self._store.list_checkpoints(run_id)),

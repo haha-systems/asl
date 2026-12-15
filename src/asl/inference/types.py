@@ -7,10 +7,25 @@ type InferenceRole = Literal["system", "user", "assistant"]
 type UsageSource = Literal["backend_reported", "client_estimated", "unavailable"]
 type MeasurementSource = Literal["backend_reported", "client_measured", "unavailable"]
 type StructuredOutputMode = Literal["prompt_json", "native_json_schema"]
+type OpenAIProvider = Literal["generic", "dashscope", "openrouter"]
+type ReasoningEffort = Literal[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max"
+]
+type ExhaustionKind = Literal[
+    "none",
+    "reasoning_budget_exhausted",
+    "response_truncated",
+    "context_overflow",
+    "experiment_budget_exhausted",
+]
 
 
 class InferenceError(Exception):
     """Base error for model inference failures."""
+
+
+class InferenceConfigError(InferenceError, ValueError):
+    """Error raised for incompatible provider or reasoning parameters."""
 
 
 class InferenceConnectionError(InferenceError):
@@ -33,6 +48,10 @@ class InferenceSchemaError(InferenceResponseError):
     """Error raised when an inference server rejects a supplied response schema."""
 
 
+class InferenceContextOverflowError(InferenceResponseError):
+    """Error raised when the server rejects a request for context length overflow."""
+
+
 @dataclass(frozen=True, slots=True)
 class InferenceMessage:
     """Single role-tagged message supplied to an inference backend."""
@@ -43,13 +62,79 @@ class InferenceMessage:
 
 @dataclass(frozen=True, slots=True)
 class SamplingConfig:
-    """Sampling parameters for model generation."""
+    """Sampling and optional reasoning parameters for model generation."""
 
     temperature: float = 0.2
     top_p: float = 0.95
     max_tokens: int = 1024
     seed: int | None = None
     stop: tuple[str, ...] = ()
+    reasoning_enabled: bool | None = None
+    reasoning_budget_tokens: int | None = None
+    reasoning_effort: ReasoningEffort | None = None
+    max_completion_tokens: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate parameter ranges and mutual exclusivity."""
+        if self.max_tokens < 1:
+            raise InferenceConfigError("max_tokens must be at least 1.")
+        if self.max_completion_tokens is not None and self.max_completion_tokens < 1:
+            raise InferenceConfigError("max_completion_tokens must be at least 1.")
+        if (
+            self.reasoning_budget_tokens is not None
+            and self.reasoning_budget_tokens < 1
+        ):
+            raise InferenceConfigError("reasoning_budget_tokens must be at least 1.")
+        if (
+            self.reasoning_budget_tokens is not None
+            and self.reasoning_effort is not None
+        ):
+            raise InferenceConfigError(
+                "reasoning_budget_tokens and reasoning_effort are mutually exclusive."
+            )
+        if self.reasoning_enabled is False and (
+            self.reasoning_budget_tokens is not None
+            or self.reasoning_effort is not None
+        ):
+            raise InferenceConfigError(
+                "Cannot set reasoning_budget_tokens or reasoning_effort "
+                "when reasoning_enabled is False."
+            )
+        if self.reasoning_enabled is True and self.reasoning_effort == "none":
+            raise InferenceConfigError(
+                "Cannot set reasoning_enabled=True with reasoning_effort='none'."
+            )
+
+    def effective_completion_limit(self) -> int:
+        """Return total completion token limit including reasoning tokens."""
+        if self.max_completion_tokens is not None:
+            return self.max_completion_tokens
+        return self.max_tokens
+
+    def has_reasoning_controls(self) -> bool:
+        """Return True when any reasoning parameter is explicitly configured."""
+        return any(
+            val is not None
+            for val in (
+                self.reasoning_enabled,
+                self.reasoning_budget_tokens,
+                self.reasoning_effort,
+            )
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-serializable representation of sampling settings."""
+        return {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "max_tokens": self.max_tokens,
+            "max_completion_tokens": self.max_completion_tokens,
+            "seed": self.seed,
+            "stop": list(self.stop),
+            "reasoning_enabled": self.reasoning_enabled,
+            "reasoning_budget_tokens": self.reasoning_budget_tokens,
+            "reasoning_effort": self.reasoning_effort,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +153,15 @@ class BackendCapabilities:
     kv_cache: bool = False
     activation_hooks: bool = False
     graph_integration: bool = False
+    provider_name: str = "generic"
+    reasoning_toggle: bool = False
+    reasoning_budget: bool = False
+    reasoning_effort: bool = False
+    supported_reasoning_efforts: tuple[str, ...] = ()
+    reasoning_included_in_completion_limit: bool = False
+    completion_limit_param: Literal["max_tokens", "max_completion_tokens"] = (
+        "max_tokens"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,13 +191,20 @@ class BackendStatus:
 
 @dataclass(frozen=True, slots=True)
 class TokenUsage:
-    """Token counts with explicit provenance."""
+    """Token counts with explicit provenance without double-counting reasoning."""
 
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
     cached_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    answer_tokens: int | None = None
     source: UsageSource = "unavailable"
+
+    @property
+    def total_completion_tokens(self) -> int | None:
+        """Return total completion tokens inclusive of reasoning tokens."""
+        return self.output_tokens
 
 
 @dataclass(frozen=True, slots=True)

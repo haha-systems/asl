@@ -16,10 +16,12 @@ def create_app(
     *,
     db_path: Path | str = "results/asl_experiments.db",
     export_dir: Path | str = "results/exports",
+    prompts_dir: Path | str | None = None,
 ) -> FastAPI:
     """Create configured FastAPI application for HTTP and WebSocket control."""
     store = ExperimentStore(db_path)
-    manager = ExperimentManager(store)
+    resolved_prompts = Path(prompts_dir) if prompts_dir is not None else None
+    manager = ExperimentManager(store, prompts_dir=resolved_prompts)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:

@@ -26,6 +26,7 @@ class PlaybackFrame(BaseModel):
     decision: dict[str, Any] | None = None
     action: dict[str, Any] | None = None
     intervention: dict[str, Any] | None = None
+    journal_entries: list[dict[str, Any]] = []
 
 
 class RecordedPlayback(BaseModel):
@@ -61,6 +62,7 @@ class ExperimentPlayback:
         current_decision: dict[str, Any] | None = None
         current_action: dict[str, Any] | None = None
         current_intervention: dict[str, Any] | None = None
+        current_journal_entries: list[dict[str, Any]] = []
 
         frames: list[PlaybackFrame] = []
         for event in events:
@@ -83,6 +85,14 @@ class ExperimentPlayback:
                 pred = payload.get("prediction")
                 if isinstance(pred, dict):
                     current_predictions = [*current_predictions, pred]
+            elif etype is ExperimentEventType.BRANCH_CREATED:
+                inherited = payload.get("inherited_journal_entries")
+                if isinstance(inherited, list):
+                    current_journal_entries = [
+                        dict(item) for item in inherited if isinstance(item, dict)
+                    ]
+            elif etype is ExperimentEventType.PARTICIPANT_JOURNAL_ENTRY:
+                current_journal_entries = [*current_journal_entries, dict(payload)]
             elif etype is ExperimentEventType.PARTICIPANT_DECISION:
                 current_decision = payload
             elif etype in (
@@ -107,6 +117,7 @@ class ExperimentPlayback:
                     decision=current_decision,
                     action=current_action,
                     intervention=current_intervention,
+                    journal_entries=list(current_journal_entries),
                 )
             )
 

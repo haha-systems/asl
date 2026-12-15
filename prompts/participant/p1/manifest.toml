@@ -1,0 +1,11 @@
+prompt_id = "p1"
+version = "1.0.0"
+description = "Structured cognitive process prompt with explicit state, causality, consistency, and uncertainty steps."
+supported_response_schema_version = "1.0.0"
+required_variables = [
+  "protocol_settings",
+  "observation",
+  "observation_id",
+  "tick",
+  "tick_duration_s",
+]

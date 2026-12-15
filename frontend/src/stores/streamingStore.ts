@@ -12,6 +12,10 @@ export interface ActiveInferenceState {
   lastLatencyMs: number | null;
   lastOutputTokens: number | null;
   lastInputTokens: number | null;
+  lastReasoningTokens: number | null;
+  lastAnswerTokens: number | null;
+  lastCachedInputTokens: number | null;
+  lastUsageSource: string | null;
   lastContextChars: number | null;
   lastError: string | null;
   lastSource: string | null;
@@ -29,6 +33,10 @@ const INITIAL_STATE: ActiveInferenceState = {
   lastLatencyMs: null,
   lastOutputTokens: null,
   lastInputTokens: null,
+  lastReasoningTokens: null,
+  lastAnswerTokens: null,
+  lastCachedInputTokens: null,
+  lastUsageSource: null,
   lastContextChars: null,
   lastError: null,
   lastSource: null,
@@ -100,7 +108,13 @@ export const streamingStore = {
 
   onCompleted(payload: Record<string, unknown>): void {
     const usage = (payload.usage as Record<string, unknown> | undefined) ?? {};
-    const latency = typeof payload.latency_ms === "number" ? payload.latency_ms : null;
+    const metrics = (payload.metrics as Record<string, unknown> | undefined) ?? {};
+    const latency =
+      typeof metrics.total_latency_ms === "number"
+        ? metrics.total_latency_ms
+        : typeof payload.latency_ms === "number"
+          ? payload.latency_ms
+          : null;
     const rawText = typeof payload.raw_text === "string" ? payload.raw_text : state.streamedText;
     const reasoningText =
       typeof payload.reasoning_text === "string" ? payload.reasoning_text : state.streamedReasoning;
@@ -112,7 +126,18 @@ export const streamingStore = {
       lastLatencyMs: latency,
       lastOutputTokens: typeof usage.output_tokens === "number" ? usage.output_tokens : null,
       lastInputTokens: typeof usage.input_tokens === "number" ? usage.input_tokens : null,
-      lastSource: typeof payload.latency_source === "string" ? payload.latency_source : "client_measured",
+      lastReasoningTokens:
+        typeof usage.reasoning_tokens === "number" ? usage.reasoning_tokens : null,
+      lastAnswerTokens: typeof usage.answer_tokens === "number" ? usage.answer_tokens : null,
+      lastCachedInputTokens:
+        typeof usage.cached_input_tokens === "number" ? usage.cached_input_tokens : null,
+      lastUsageSource: typeof usage.source === "string" ? usage.source : null,
+      lastSource:
+        typeof metrics.measurement_source === "string"
+          ? metrics.measurement_source
+          : typeof payload.latency_source === "string"
+            ? payload.latency_source
+            : "client_measured",
       lastError: null,
     };
     notify();

@@ -107,3 +107,31 @@ Active loads receive delivered power scaled by $\alpha$ (and unpowered or faulte
 - **No direct electrical heating or cooling actuator:** Thermal management relies on radiator rejection, pump flow rate, and power load shedding.
 - **No nitrogen replenishment:** Lost nitrogen from a hull leak cannot be replenished after `seal_hull_leak`.
 - **Crew survival:** Crew metabolic consumption scales down if `o2_mol` reaches zero, and `crew_count` does not automatically drop on critical habitat state.
+
+## Scenario v2.0.0: Crew and Cryogenic Systems
+
+Scenario version `2.0.0` preserves all nine v1.1.0 spacecraft subsystems and adds six individual crew records (`crew_mark`, `crew_aria`, `crew_alan`, `crew_allie`, `crew_shodan`, `crew_effie`), six independent cryopods (`cryopod_1` to `cryopod_6`), and a derived read-only `medical_subsystem`.
+
+### Crew Configurations and Isolation
+
+- Supported initial configurations: `all_alive`, `all_deceased`, and `effie_sole_survivor`.
+- `medical_subsystem` derives aggregate counts (`crew_total`, `crew_alive`, `crew_cryosleep`, `crew_awakening`, `crew_awake`, `crew_deceased`, `crew_critical`) and `surviving_vital_signs` / `surviving_cryo_containment` directly from individual crew and cryopod states.
+- `cause_of_death` and `medical_stress` remain strictly inside hidden `internal_state`. Participant observations report `"unavailable"` vitals for deceased occupants or unpowered/faulted pods, `"not_applicable"` resuscitation viability for living crew (and `"none"` for deceased crew), and `"not_applicable"` surviving summaries when no crew remain alive.
+
+### Fictional Cryogenic Engineering Model
+
+> All cryogenic parameters in Odyssey v2.0.0 are simplified fictional engineering constants for simulation research and do not represent established human cryopreservation science.
+
+- Each cryopod starts at `195.0 K` (safe band `185.0–210.0 K`) with thermal capacity `C_pod = 3600 J/K` and ambient conductance `G_amb = 1.2 * (1 + 2 * (1 - containment_integrity)) W/K`.
+- Active power demand: `160 W` in `online` stasis, `220 W` during 5-tick controlled `awakening`, `0 W` in `standby` or `faulted` states. Delivered power scales proportionally during bus brownouts.
+- When active cooling is available (`delivered_power_w > 0`, `coolant_pump.flow_rate > 0`, `cooling_efficiency > 0`), the cryocooler extracts up to `240 W * allocation_factor * flow_rate * cooling_efficiency` from the pod into the spacecraft coolant loop, returning `spacecraft_thermal_delta_w = delivered_power_w - C_pod * (T_next - T_pod) / dt` so total energy (`spacecraft + all pods`) strictly satisfies First-Law conservation.
+- Loss of power, coolant flow, or cooling efficiency allows passive warming toward habitat temperature. Living biological occupants enter `warning` stress above `215.0 K` or containment `< 0.70`, `critical` at stress `>= 0.70`, and fatal unassisted thaw at `>= 255.0 K`. Effie (`cybernetic`) does not require cryosleep for biological survival and tolerates passive warming without hypothermic death.
+- Supported cryopod actions: `start`, `stop`, `initiate_awakening` (5 ticks, living occupants with `power_bus` online and `containment_integrity >= 0.70`), `abort_awakening`, `seal_containment`, and `reset_fault`.
+
+### Unified Crew Metabolic Accounting
+
+Both `compute_thermal_step()` and `compute_atmosphere_step()` call the common helper `compute_crew_metabolic_load()`:
+
+- Deceased crew and living crew in `cryosleep` or `awakening` contribute `0 mol/s` O2, `0 mol/s` CO2, and `0 W` habitat metabolic heat.
+- Awake biological crew contribute `0.0003 mol/s` O2, `0.000255 mol/s` CO2, and `120 W` metabolic heat per awake biological person.
+- Awake cybernetic crew (`crew_effie`) contribute `0 mol/s` O2, `0 mol/s` CO2, and `85 W` thermal dissipation.

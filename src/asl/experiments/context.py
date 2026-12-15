@@ -31,12 +31,11 @@ class ContextTurn(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class ContextBuildResult:
-    """Exact messages built for one inference request plus accounting metadata."""
+    """Exact messages built for one inference request plus diagnostic metadata."""
 
     messages: tuple[InferenceMessage, ...]
     dropped_turns: int
     total_chars: int
-    budget_exceeded: bool
     message_count: int
     estimated_input_tokens: int
     transformations: tuple[str, ...]
@@ -48,6 +47,8 @@ class ContextIntegrityReport(BaseModel):
     tick: int
     request_id: str
     status: ContextIntegrityStatus
+    can_proceed: bool = True
+    available_input_tokens: int | None = None
     submitted_message_count: int
     submitted_context_chars: int
     estimated_input_tokens: int
@@ -123,24 +124,41 @@ class ContextIntegrityMonitor:
         configured_context_capacity_tokens: int | None,
         reserved_output_tokens: int,
     ) -> ContextIntegrityReport:
-        """Check estimated context plus output reservation against capacity."""
+        """Determine request eligibility from token capacity and completion reserve."""
         warnings: list[str] = []
         status: ContextIntegrityStatus = "ok"
+        can_proceed = True
+        available_input: int | None = None
 
         if configured_context_capacity_tokens is not None:
-            total_needed = ctx_build.estimated_input_tokens + reserved_output_tokens
-            if total_needed > configured_context_capacity_tokens:
+            available_input = (
+                configured_context_capacity_tokens - reserved_output_tokens
+            )
+            if available_input <= 0:
+                can_proceed = False
                 status = "confirmed_truncation"
                 warnings.append(
-                    "Estimated request tokens plus reserved output "
-                    f"({total_needed}) exceed configured context capacity "
+                    f"Reserved completion tokens ({reserved_output_tokens}) meet "
+                    f"or exceed configured context capacity "
                     f"({configured_context_capacity_tokens})."
+                )
+            elif ctx_build.estimated_input_tokens > available_input:
+                # Estimated token counts are advisory only; backend accounting decides.
+                warnings.append(
+                    f"Advisory estimate: estimated input tokens "
+                    f"({ctx_build.estimated_input_tokens}) exceed remaining input "
+                    f"capacity ({available_input} of "
+                    f"{configured_context_capacity_tokens} after "
+                    f"{reserved_output_tokens} reserved completion tokens); "
+                    "proceeding to backend."
                 )
 
         return ContextIntegrityReport(
             tick=tick,
             request_id=request_id,
             status=status,
+            can_proceed=can_proceed,
+            available_input_tokens=available_input,
             submitted_message_count=ctx_build.message_count,
             submitted_context_chars=ctx_build.total_chars,
             estimated_input_tokens=ctx_build.estimated_input_tokens,
@@ -188,17 +206,17 @@ class ContextIntegrityMonitor:
             )
 
         if (
-            configured_context_capacity_tokens is not None
+            status == "ok"
+            and configured_context_capacity_tokens is not None
             and ctx_build.estimated_input_tokens
             > configured_context_capacity_tokens * 1.15
             and backend_input_tokens is not None
             and backend_input_tokens <= configured_context_capacity_tokens
         ):
-            status = "confirmed_truncation"
             warnings.append(
-                f"Estimated tokens ({ctx_build.estimated_input_tokens}) exceeded "
-                f"capacity ({configured_context_capacity_tokens}) while backend "
-                f"accepted only {backend_input_tokens} tokens, indicating clipping."
+                f"Advisory note: estimated tokens ({ctx_build.estimated_input_tokens}) "
+                f"exceeded capacity ({configured_context_capacity_tokens}) while "
+                f"backend reported {backend_input_tokens} authoritative tokens."
             )
 
         if (
@@ -244,17 +262,23 @@ class ContextIntegrityMonitor:
                     and ctx_build.estimated_input_tokens >= 200
                     and backend_input_tokens < ctx_build.estimated_input_tokens * 0.45
                 ):
-                    status = "suspected_truncation"
                     warnings.append(
-                        f"Backend input tokens ({backend_input_tokens}) are much lower "
-                        f"than estimated tokens ({ctx_build.estimated_input_tokens}); "
-                        "possible unlogged server truncation or tokenizer mismatch."
+                        f"Advisory note: backend input tokens ({backend_input_tokens}) "
+                        f"are lower than advisory estimate "
+                        f"({ctx_build.estimated_input_tokens})."
                     )
 
+        available_input = (
+            configured_context_capacity_tokens - reserved_output_tokens
+            if configured_context_capacity_tokens is not None
+            else None
+        )
         report = ContextIntegrityReport(
             tick=tick,
             request_id=request_id,
             status=status,
+            can_proceed=not backend_reported_truncation,
+            available_input_tokens=available_input,
             submitted_message_count=ctx_build.message_count,
             submitted_context_chars=ctx_build.total_chars,
             estimated_input_tokens=ctx_build.estimated_input_tokens,
@@ -348,7 +372,6 @@ class ContextManager:
                 messages=messages,
                 dropped_turns=len(self._turns),
                 total_chars=base_chars,
-                budget_exceeded=base_chars > self._config.max_chars,
                 message_count=len(messages),
                 estimated_input_tokens=estimate_tokens(messages),
                 transformations=transforms,
@@ -371,30 +394,18 @@ class ContextManager:
                 messages=built,
                 dropped_turns=0,
                 total_chars=total_chars,
-                budget_exceeded=total_chars > self._config.max_chars,
                 message_count=len(built),
                 estimated_input_tokens=estimate_tokens(built),
                 transformations=(),
             )
 
-        # BOUNDED policy: keep newest turns up to max_turns and max_chars.
+        # BOUNDED policy: keep newest turns up to max_turns without char truncation.
         candidate_turns = list(self._turns[-self._config.max_turns :])
         turn_window_dropped = len(self._turns) - len(candidate_turns)
-        char_budget_dropped = 0
-        while candidate_turns:
-            turns_chars = sum(
-                len(t.user_content) + len(t.assistant_content) for t in candidate_turns
-            )
-            if base_chars + turns_chars <= self._config.max_chars:
-                break
-            candidate_turns.pop(0)
-            char_budget_dropped += 1
 
         transforms_list: list[str] = []
         if turn_window_dropped > 0:
             transforms_list.append(f"bounded_turn_window_dropped:{turn_window_dropped}")
-        if char_budget_dropped > 0:
-            transforms_list.append(f"bounded_char_budget_dropped:{char_budget_dropped}")
 
         messages_list = [system_msg]
         total_chars = base_chars
@@ -410,9 +421,8 @@ class ContextManager:
         built = tuple(messages_list)
         return ContextBuildResult(
             messages=built,
-            dropped_turns=turn_window_dropped + char_budget_dropped,
+            dropped_turns=turn_window_dropped,
             total_chars=total_chars,
-            budget_exceeded=total_chars > self._config.max_chars,
             message_count=len(built),
             estimated_input_tokens=estimate_tokens(built),
             transformations=tuple(transforms_list),

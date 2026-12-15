@@ -2,7 +2,9 @@ import { useSyncExternalStore } from "react";
 
 export type NavViewId =
   | "spacecraft"
+  | "crew"
   | "cognition"
+  | "journal"
   | "predictions"
   | "timeline"
   | "inference"

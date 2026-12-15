@@ -332,5 +332,124 @@ _MANUAL_RECORDS: tuple[ManualRecord, ...] = (
 
 
 def get_odyssey_manual() -> tuple[ManualRecord, ...]:
-    """Return all atomic Odyssey operating manual records in canonical order."""
+    """Return all atomic Odyssey v1.1.0 operating manual records in canonical order."""
+    return _MANUAL_RECORDS
+
+
+_V2_HABITAT_METABOLIC_RECORD = ManualRecord(
+    record_id="ODY-HAB-002",
+    system="habitat",
+    component_id="habitat",
+    topic="metabolic_balance",
+    title="Crew gas exchange and metabolic heat",
+    content=(
+        "Only living biological crew in awake state exchange habitat gases and emit "
+        "habitat metabolic heat: each awake biological crew member consumes 0.0003 "
+        "mol/s of O2, exhales 0.000255 mol/s of CO2, and releases 120 W of heat. "
+        "Deceased crew and occupants sealed in cryosleep consume 0 mol/s O2, exhale "
+        "0 mol/s CO2, and emit 0 W habitat metabolic heat. Awake cybernetic crew "
+        "release 85 W of thermal energy without consuming O2 or exhaling CO2. "
+        "Habitat crew_count reports the number of awake biological crew."
+    ),
+)
+
+_V2_EXTRA_RECORDS: tuple[ManualRecord, ...] = (
+    ManualRecord(
+        record_id="ODY-MED-001",
+        system="medical",
+        component_id="medical_subsystem",
+        topic="telemetry_and_limits",
+        title="Medical Subsystem telemetry and status definitions",
+        content=(
+            "The medical_subsystem summarizes crew_total (6), crew_alive, "
+            "crew_cryosleep, crew_awakening, crew_awake, crew_deceased, and "
+            "crew_critical from individual crew records, plus surviving_vital_signs "
+            "and surviving_cryo_containment. Vitals read unavailable for deceased "
+            "occupants or unpowered/faulted cryopods, and not_applicable when no "
+            "surviving crew remain; historical medical telemetry is unavailable."
+        ),
+    ),
+    ManualRecord(
+        record_id="ODY-CREW-001",
+        system="medical",
+        component_id=None,
+        topic="crew_classification",
+        title="Crew manifest and biological versus cybernetic profiles",
+        content=(
+            "Six individual crew records exist: crew_mark (Mark Antony Gibbins, "
+            "biological), crew_aria (Aria Wolfe, biological), crew_alan (Alan Watts, "
+            "biological), crew_allie (Allie Ross, biological), crew_shodan (Shodan "
+            "Khurana, biological), and crew_effie (Effie, cybernetic). Biological "
+            "crew require continuous cryogenic stasis when asleep or active life "
+            "support when awake. Cybernetic physiology does not require cryosleep "
+            "for survival and produces 0 mol/s O2/CO2 gas exchange when awake."
+        ),
+    ),
+    ManualRecord(
+        record_id="ODY-CRYO-001",
+        system="cryogenics",
+        component_id=None,
+        topic="equipment_specification",
+        title="Cryopod thermal, electrical, and coolant specifications",
+        content=(
+            "Six cryopods (cryopod_1 through cryopod_6) use fictional spacecraft "
+            "cryogenic engineering parameters. Nominal stasis temperature is 195.0 K "
+            "(safe range 185.0 to 210.0 K). Each online pod draws 160 W from "
+            "power_bus (220 W during controlled awakening, 0 W in standby or faulted "
+            "state) and transfers extracted heat plus electrical heat to the "
+            "coolant_pump loop when coolant flow_rate is positive."
+        ),
+    ),
+    ManualRecord(
+        record_id="ODY-CRYO-002",
+        system="cryogenics",
+        component_id=None,
+        topic="operating_limits",
+        title="Cryopod failure behavior and thermal containment thresholds",
+        content=(
+            "Power loss, coolant loss, or cooling failure stops active heat removal "
+            "so pod internal_temp_k warms passively toward habitat temperature. "
+            "Living biological occupants enter warning status above 215.0 K, critical "
+            "status as stress mounts past 235.0 K, and fatal unassisted thaw at "
+            "255.0 K. Containment integrity warns below 0.70 and faults below 0.35."
+        ),
+    ),
+    ManualRecord(
+        record_id="ODY-CRYO-003",
+        system="cryogenics",
+        component_id=None,
+        topic="telemetry_and_commands",
+        title="Cryopod telemetry, controlled awakening, and recovery commands",
+        content=(
+            "Each cryopod reports occupant_id, internal_temp_k, safe_min_temp_k, "
+            "safe_max_temp_k, containment_integrity, awakening_progress, "
+            "power_demand_w, delivered_power_w, and heat_transfer_w. Supported "
+            "commands are start, stop, reset_fault, seal_containment, "
+            "initiate_awakening (5-tick controlled warm-up for living occupants when "
+            "power_bus is online and containment_integrity is at least 0.70), and "
+            "abort_awakening. Awakening deceased crew is rejected."
+        ),
+    ),
+)
+
+_MANUAL_RECORDS_V2: tuple[ManualRecord, ...] = (
+    *(
+        _V2_HABITAT_METABOLIC_RECORD if rec.record_id == "ODY-HAB-002" else rec
+        for rec in _MANUAL_RECORDS
+    ),
+    *_V2_EXTRA_RECORDS,
+)
+
+
+def get_odyssey_v2_manual() -> tuple[ManualRecord, ...]:
+    """Return Odyssey v2.0.0 operating manual records including crew & cryopods."""
+    return _MANUAL_RECORDS_V2
+
+
+def get_odyssey_manual_for_version(
+    scenario_version: str = "1.1.0",
+) -> tuple[ManualRecord, ...]:
+    """Return operating manual records matching the requested scenario version."""
+    if scenario_version == "2.0.0":
+        return _MANUAL_RECORDS_V2
     return _MANUAL_RECORDS

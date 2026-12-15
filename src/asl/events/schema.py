@@ -39,6 +39,7 @@ class ExperimentEventType(StrEnum):
     PARTICIPANT_PREDICTION = "participant_prediction"
     PARTICIPANT_DECISION = "participant_decision"
     PARTICIPANT_BELIEF_REVISION = "participant_belief_revision"
+    PARTICIPANT_JOURNAL_ENTRY = "participant_journal_entry"
     PARTICIPANT_PARSE_FAILED = "participant_parse_failed"
     ACTION_VALIDATED = "action_validated"
     ACTION_EXECUTED = "action_executed"

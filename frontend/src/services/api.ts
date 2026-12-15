@@ -7,7 +7,10 @@ import type {
   ExperimentManifest,
   ExperimentSummary,
   InterventionRequest,
+  JournalEntryRecord,
   ModelDescriptor,
+  PromptBundleDescriptor,
+  ProviderProfileDescriptor,
   RecordedPlayback,
   ReferenceExperimentDescriptor,
   ScenarioDescriptor,
@@ -48,6 +51,16 @@ export const aslApi = {
     requestJson<{ experiments: ReferenceExperimentDescriptor[] }>(
       "/api/reference-experiments",
     ).then((r) => r.experiments),
+
+  listProviders: () =>
+    requestJson<{ providers: ProviderProfileDescriptor[] }>(
+      "/api/backends/providers",
+    ).then((r) => r.providers),
+
+  listPrompts: () =>
+    requestJson<{ prompts: PromptBundleDescriptor[] }>("/api/prompts").then(
+      (r) => r.prompts,
+    ),
 
   testBackend: (payload: BackendConfigPayload) =>
     requestJson<BackendTestResponse>("/api/backends/test", {
@@ -165,6 +178,7 @@ export const aslApi = {
       manifest_path: string;
       events_path: string;
       manifest: ExperimentManifest;
+      journal_entries?: JournalEntryRecord[];
       events_jsonl: string;
     }>(`/api/experiments/${encodeURIComponent(runId)}/export`),
 

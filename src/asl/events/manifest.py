@@ -3,13 +3,13 @@
 import hashlib
 import json
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from asl.events.schema import utc_now_iso
-from asl.scenarios.human.manual import get_odyssey_manual
+from asl.scenarios.human.manual import ManualRecord, get_odyssey_manual
 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "api_key",
@@ -64,8 +64,13 @@ def get_git_commit() -> str | None:
     return commit or None
 
 
-def compute_manual_hash() -> str:
-    """Compute a deterministic SHA-256 digest of the Odyssey operating manual."""
+def compute_manual_hash(
+    manual_records: Sequence[ManualRecord] | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 digest of the supplied operating manual."""
+    source_records = (
+        manual_records if manual_records is not None else get_odyssey_manual()
+    )
     records = [
         {
             "record_id": rec.record_id,
@@ -75,7 +80,7 @@ def compute_manual_hash() -> str:
             "title": rec.title,
             "content": rec.content,
         }
-        for rec in get_odyssey_manual()
+        for rec in source_records
     ]
     encoded = json.dumps(records, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
@@ -100,14 +105,23 @@ class ExperimentManifest(BaseModel):
     model_revision: str | None = None
     backend_name: str
     backend_version: str
+    backend_provider: str = "generic"
     backend_endpoint: str | None = None
     model_precision: str | None = None
     model_quantization: str | None = None
     sampling: dict[str, Any] = Field(default_factory=dict)
+    reasoning_config: dict[str, Any] = Field(default_factory=dict)
     output_mode: str = "prompt_json"
     response_schema_name: str | None = None
     response_schema_hash: str | None = None
+    response_schema_version: str = "1.0.0"
     response_schema: dict[str, Any] | None = None
+    prompt_id: str = "p0"
+    prompt_version: str | None = None
+    prompt_description: str | None = None
+    prompt_hashes: dict[str, str] = Field(default_factory=dict)
+    prompt_templates: dict[str, str] = Field(default_factory=dict)
+    journal_enabled: bool = False
     reference_experiment_version: str | None = None
     prediction_feedback_policy: str = "disabled"
     enable_action: bool = True
@@ -117,6 +131,8 @@ class ExperimentManifest(BaseModel):
     participant_instructions: str = ""
     operating_manual_version: str | None = None
     operating_manual_hash: str | None = None
+    crew_configuration: str | None = None
+    initial_crew_status_report: str | None = None
     scheduled_interventions: list[dict[str, Any]] = Field(default_factory=list)
     budgets: dict[str, Any] = Field(default_factory=dict)
     evaluation_config: dict[str, Any] = Field(default_factory=dict)

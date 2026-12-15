@@ -5,12 +5,25 @@ from asl.inference.openai_compat import (
     OpenAICompatibleConfig,
 )
 from asl.inference.protocol import InferenceBackend
+from asl.inference.providers import (
+    MIN_STRUCTURED_ANSWER_HEADROOM_TOKENS,
+    PROVIDER_PROFILES,
+    EffectiveReasoningConfig,
+    ProviderProfile,
+    build_provider_completion_params,
+    get_provider_profile,
+    list_provider_profiles,
+    resolve_effective_reasoning_for_capabilities,
+)
 from asl.inference.scripted import ScriptedInferenceBackend, ScriptedReply
 from asl.inference.types import (
     BackendCapabilities,
     BackendStatus,
+    ExhaustionKind,
     InferenceCancelledError,
+    InferenceConfigError,
     InferenceConnectionError,
+    InferenceContextOverflowError,
     InferenceError,
     InferenceMessage,
     InferenceMetrics,
@@ -23,6 +36,8 @@ from asl.inference.types import (
     JsonSchemaResponseFormat,
     MeasurementSource,
     ModelInfo,
+    OpenAIProvider,
+    ReasoningEffort,
     SamplingConfig,
     StreamChunk,
     StructuredOutputMode,
@@ -31,11 +46,17 @@ from asl.inference.types import (
 )
 
 __all__: list[str] = [
+    "MIN_STRUCTURED_ANSWER_HEADROOM_TOKENS",
+    "PROVIDER_PROFILES",
     "BackendCapabilities",
     "BackendStatus",
+    "EffectiveReasoningConfig",
+    "ExhaustionKind",
     "InferenceBackend",
     "InferenceCancelledError",
+    "InferenceConfigError",
     "InferenceConnectionError",
+    "InferenceContextOverflowError",
     "InferenceError",
     "InferenceMessage",
     "InferenceMetrics",
@@ -50,6 +71,9 @@ __all__: list[str] = [
     "ModelInfo",
     "OpenAICompatibleBackend",
     "OpenAICompatibleConfig",
+    "OpenAIProvider",
+    "ProviderProfile",
+    "ReasoningEffort",
     "SamplingConfig",
     "ScriptedInferenceBackend",
     "ScriptedReply",
@@ -57,4 +81,8 @@ __all__: list[str] = [
     "StructuredOutputMode",
     "TokenUsage",
     "UsageSource",
+    "build_provider_completion_params",
+    "get_provider_profile",
+    "list_provider_profiles",
+    "resolve_effective_reasoning_for_capabilities",
 ]

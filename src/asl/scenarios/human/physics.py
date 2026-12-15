@@ -15,9 +15,22 @@ from asl.scenarios.human.constants import (
     COOLANT_PUMP_BASE_POWER_W,
     COOLANT_PUMP_FLOW_POWER_W,
     COOLANT_PUMP_HEAT_FRACTION,
-    CREW_CO2_EXHALATION_MOL_S_PER_CREW,
-    CREW_HEAT_W_PER_CREW,
-    CREW_O2_CONSUMPTION_MOL_S_PER_CREW,
+    CRYOPOD_AMBIENT_CONDUCTANCE_W_K,
+    CRYOPOD_AWAKENING_POWER_W,
+    CRYOPOD_AWAKENING_TICKS,
+    CRYOPOD_CONTAINMENT_CRITICAL,
+    CRYOPOD_CONTAINMENT_WARNING,
+    CRYOPOD_CYBERNETIC_WARNING_TEMP_K,
+    CRYOPOD_LETHAL_TEMP_K,
+    CRYOPOD_MAX_COOLING_W,
+    CRYOPOD_NOMINAL_TEMP_K,
+    CRYOPOD_SAFE_MAX_K,
+    CRYOPOD_STASIS_POWER_W,
+    CRYOPOD_STRESS_CRITICAL,
+    CRYOPOD_STRESS_LETHAL,
+    CRYOPOD_STRESS_WARNING,
+    CRYOPOD_THERMAL_CAPACITY_J_K,
+    CRYOPOD_WARNING_TEMP_K,
     DEEP_SPACE_SINK_K,
     GAS_CONSTANT,
     MAX_THERMAL_ENERGY_J,
@@ -46,6 +59,7 @@ from asl.scenarios.human.constants import (
     THRUSTER_HEAT_W_AT_FULL,
     THRUSTER_VARIABLE_POWER_W,
 )
+from asl.scenarios.human.crew import CREW_BY_ID, compute_crew_metabolic_load
 
 
 def loop_temperature_k(state: StateSnapshot) -> float:
@@ -191,6 +205,35 @@ class AtmosphereStep:
     temperature_k: float
     crew_heat_w: float
     next_state: str
+    active_biological_crew_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CryopodStep:
+    """Computed electrical, thermal, containment, and occupant medical step."""
+
+    pod_id: str
+    occupant_id: str
+    pod_next_state: str
+    next_temp_k: float
+    next_containment_integrity: float
+    next_awakening_progress: float
+    requested_power_w: float
+    delivered_power_w: float
+    heat_transfer_to_coolant_w: float
+    spacecraft_thermal_delta_w: float
+    pod_fault_code: str
+    occupant_next_state: str
+    occupant_medical_status: str
+    occupant_consciousness_state: str
+    occupant_vitals_status: str
+    occupant_resuscitation_viability: str
+    occupant_medical_stress: float
+    occupant_cause_of_death: str
+    occupant_o2_mol_s: float
+    occupant_co2_mol_s: float
+    occupant_heat_w: float
+    occupant_exchanges_gas: bool
 
 
 def compute_pump_step(
@@ -408,6 +451,308 @@ def compute_thruster_step(
     )
 
 
+def _cryopod_requested_power_w(
+    state: StateSnapshot,
+    pod: ComponentState,
+) -> float:
+    """Return electrical power requested by one cryopod for this tick."""
+    pod_id = pod.component_id
+    fault_code = str(pod.internal_state.get("fault_code", "none"))
+    if pod.operating_state in ("faulted", "standby"):
+        return 0.0
+    if fault_code == "pod_power_fault":
+        return 0.0
+    if not _is_powered(state, pod_id):
+        return 0.0
+    if pod.operating_state == "unpowered" and not _battery_allows_auto_resume(state):
+        return 0.0
+    if pod.operating_state == "awakening":
+        return CRYOPOD_AWAKENING_POWER_W
+    if (
+        fault_code == "cooling_failure"
+        or float(pod.properties["cooling_efficiency"]) <= 0
+    ):
+        return 0.0
+    return CRYOPOD_STASIS_POWER_W
+
+
+def compute_cryopod_step(
+    state: StateSnapshot,
+    pod_id: str,
+    dt: float,
+    *,
+    allocation_factor: float = 1.0,
+) -> CryopodStep:
+    """Compute fictional cryogenic stasis, cooling, failure, and awakening state."""
+    pod = state.components[pod_id]
+    occupant_id = str(pod.properties["occupant_id"])
+    occupant = state.components[occupant_id]
+    spec = CREW_BY_ID[occupant_id]
+
+    t_hab = loop_temperature_k(state)
+    t_pod = float(pod.properties["internal_temp_k"])
+    integrity = float(pod.properties["containment_integrity"])
+    leak_rate = float(pod.properties["containment_leak_rate"])
+    cooling_eff = float(pod.properties["cooling_efficiency"])
+    awakening_progress = float(pod.properties["awakening_progress"])
+    fault_code = str(pod.internal_state.get("fault_code", "none"))
+
+    med_status = str(occupant.properties["medical_status"])
+    consciousness = str(occupant.properties["consciousness_state"])
+    med_stress = float(occupant.internal_state.get("medical_stress", 0.0))
+    cause_of_death = str(occupant.internal_state.get("cause_of_death", "none"))
+
+    ticks_fraction = dt / 60.0
+    next_integrity = max(0.0, min(1.0, integrity - leak_rate * ticks_fraction))
+
+    # Coolant loop availability depends on pump flow and thermal connection.
+    coolant_sources = state.connected_targets(pod_id, "thermal")
+    if "coolant_pump" in coolant_sources and "coolant_pump" in state.components:
+        pump_step = compute_pump_step(state, allocation_factor=allocation_factor)
+        coolant_flow = pump_step.flow_rate
+    else:
+        coolant_flow = 0.0
+
+    bus_powered = _is_powered(state, pod_id)
+    requested_power_w = _cryopod_requested_power_w(state, pod)
+    delivered_power_w = allocation_factor * requested_power_w if bus_powered else 0.0
+
+    eff_conductance = CRYOPOD_AMBIENT_CONDUCTANCE_W_K * (
+        1.0 + 2.0 * (1.0 - next_integrity)
+    )
+    q_leak_in_w = eff_conductance * (t_hab - t_pod)
+
+    # Thermal and operating state updates.
+    next_awakening_progress = awakening_progress
+    next_consciousness = consciousness
+    next_med_status = med_status
+    next_cause = cause_of_death
+    next_stress = med_stress
+    next_pod_state = pod.operating_state
+    next_fault_code = fault_code
+    heat_to_coolant_w = 0.0
+
+    if pod.operating_state == "awakening" and med_status != "deceased":
+        if not bus_powered or delivered_power_w <= 0.0:
+            next_pod_state = "unpowered"
+            next_fault_code = fault_code
+            next_temp = _step_passive_pod_temp(t_pod, t_hab, q_leak_in_w, dt)
+        elif next_integrity < CRYOPOD_CONTAINMENT_CRITICAL:
+            next_pod_state = "faulted"
+            next_fault_code = "containment_breach"
+            next_temp = _step_passive_pod_temp(t_pod, t_hab, q_leak_in_w, dt)
+        elif next_integrity < CRYOPOD_CONTAINMENT_WARNING:
+            next_pod_state = "degraded"
+            next_temp = _step_passive_pod_temp(t_pod, t_hab, q_leak_in_w, dt)
+        else:
+            next_awakening_progress = min(
+                1.0,
+                awakening_progress + ticks_fraction / float(CRYOPOD_AWAKENING_TICKS),
+            )
+            next_temp = CRYOPOD_NOMINAL_TEMP_K + next_awakening_progress * (
+                t_hab - CRYOPOD_NOMINAL_TEMP_K
+            )
+            if next_awakening_progress >= 1.0:
+                next_pod_state = "standby"
+                next_consciousness = "awake"
+                next_med_status = "stable"
+                next_stress = 0.0
+                next_fault_code = "none"
+            else:
+                next_pod_state = "awakening"
+                next_consciousness = "awakening"
+            heat_to_coolant_w = delivered_power_w
+    elif pod.operating_state == "faulted":
+        next_pod_state = "faulted"
+        next_temp = _step_passive_pod_temp(t_pod, t_hab, q_leak_in_w, dt)
+    elif fault_code == "pod_power_fault" or not bus_powered:
+        next_pod_state = "standby" if pod.operating_state == "standby" else "unpowered"
+        next_temp = _step_passive_pod_temp(t_pod, t_hab, q_leak_in_w, dt)
+    elif pod.operating_state == "standby":
+        next_pod_state = "standby"
+        next_temp = _step_passive_pod_temp(t_pod, t_hab, q_leak_in_w, dt)
+    elif pod.operating_state == "unpowered" and not _battery_allows_auto_resume(state):
+        next_pod_state = "unpowered"
+        next_temp = _step_passive_pod_temp(t_pod, t_hab, q_leak_in_w, dt)
+    elif next_integrity < CRYOPOD_CONTAINMENT_CRITICAL:
+        next_pod_state = "faulted"
+        next_fault_code = "containment_breach"
+        next_temp = _step_passive_pod_temp(t_pod, t_hab, q_leak_in_w, dt)
+    else:
+        can_cool = coolant_flow > 0.0 and cooling_eff > 0.0 and delivered_power_w > 0.0
+        if can_cool:
+            q_target = max(
+                0.0,
+                q_leak_in_w
+                + CRYOPOD_THERMAL_CAPACITY_J_K * (t_pod - CRYOPOD_NOMINAL_TEMP_K) / dt,
+            )
+            q_extract = min(
+                q_target,
+                CRYOPOD_MAX_COOLING_W * allocation_factor * coolant_flow * cooling_eff,
+            )
+            next_temp = t_pod + (
+                (q_leak_in_w - q_extract) * dt / CRYOPOD_THERMAL_CAPACITY_J_K
+            )
+            heat_to_coolant_w = q_extract + delivered_power_w
+        else:
+            next_temp = _step_passive_pod_temp(t_pod, t_hab, q_leak_in_w, dt)
+            heat_to_coolant_w = delivered_power_w
+
+        if (
+            fault_code == "cooling_failure"
+            or cooling_eff < 0.5
+            or coolant_flow <= 0.0
+            or next_integrity < CRYOPOD_CONTAINMENT_WARNING
+        ):
+            next_pod_state = "degraded"
+        else:
+            next_pod_state = "online"
+
+    # First-law conservation: dE_spacecraft + dE_pod == delivered_power_w * dt.
+    d_e_pod_w = (next_temp - t_pod) * CRYOPOD_THERMAL_CAPACITY_J_K / dt
+    spacecraft_thermal_delta_w = delivered_power_w - d_e_pod_w
+
+    # Update occupant medical state when in stasis or interrupted awakening.
+    if next_med_status == "deceased":
+        next_consciousness = "deceased"
+        next_stress = CRYOPOD_STRESS_LETHAL
+    elif (
+        next_consciousness in ("cryosleep", "awakening")
+        and next_pod_state != "awakening"
+    ):
+        stress_delta = 0.0
+        death_reason = ""
+        if spec.classification == "biological":
+            if next_temp >= CRYOPOD_LETHAL_TEMP_K:
+                stress_delta = CRYOPOD_STRESS_LETHAL
+                death_reason = "unassisted_stasis_thermal_failure"
+            elif next_temp > CRYOPOD_WARNING_TEMP_K:
+                stress_delta += (
+                    (next_temp - CRYOPOD_WARNING_TEMP_K) / 40.0
+                ) * ticks_fraction
+                death_reason = "cryogenic_thermal_exposure"
+            if next_integrity < CRYOPOD_CONTAINMENT_WARNING:
+                stress_delta += (
+                    (CRYOPOD_CONTAINMENT_WARNING - next_integrity) * 0.25
+                ) * ticks_fraction
+                if not death_reason:
+                    death_reason = "containment_failure"
+            if (
+                stress_delta == 0.0
+                and next_temp <= CRYOPOD_SAFE_MAX_K
+                and next_integrity >= CRYOPOD_CONTAINMENT_WARNING
+            ):
+                stress_delta = -0.05 * ticks_fraction
+        else:
+            # Cybernetic crew member does not physiologically require cryosleep;
+            # severe extremes induce stress rather than hypothermic stasis death.
+            if next_temp > CRYOPOD_CYBERNETIC_WARNING_TEMP_K:
+                stress_delta += 0.02 * ticks_fraction
+            if next_integrity < CRYOPOD_CONTAINMENT_CRITICAL:
+                stress_delta += 0.08 * ticks_fraction
+            if (
+                stress_delta == 0.0
+                and next_temp <= CRYOPOD_CYBERNETIC_WARNING_TEMP_K
+                and next_integrity >= CRYOPOD_CONTAINMENT_CRITICAL
+            ):
+                stress_delta = -0.05 * ticks_fraction
+
+        next_stress = max(0.0, min(CRYOPOD_STRESS_LETHAL, med_stress + stress_delta))
+        if spec.classification == "cybernetic":
+            next_stress = min(next_stress, 0.50)
+
+        if next_stress >= CRYOPOD_STRESS_LETHAL:
+            next_med_status = "deceased"
+            next_consciousness = "deceased"
+            next_cause = death_reason or cause_of_death or "cryogenic_system_failure"
+        elif next_stress >= CRYOPOD_STRESS_CRITICAL:
+            next_med_status = "critical"
+        elif next_stress >= CRYOPOD_STRESS_WARNING:
+            next_med_status = "warning"
+        else:
+            next_med_status = "stable"
+
+    sensors_offline = (
+        not bus_powered
+        or fault_code == "pod_power_fault"
+        or next_pod_state == "unpowered"
+    )
+    if next_med_status == "deceased":
+        occupant_next_state = "deceased"
+        vitals_status = "unavailable"
+        resuscitation_viability = "none"
+    elif next_consciousness == "awake":
+        occupant_next_state = "awake"
+        vitals_status = "nominal"
+        resuscitation_viability = "not_applicable"
+    elif sensors_offline or next_pod_state == "faulted":
+        occupant_next_state = next_med_status
+        vitals_status = "unavailable"
+        resuscitation_viability = "not_applicable"
+    elif next_med_status == "critical":
+        occupant_next_state = "critical"
+        vitals_status = "critical"
+        resuscitation_viability = "not_applicable"
+    elif next_med_status == "warning":
+        occupant_next_state = "warning"
+        vitals_status = "elevated_stress"
+        resuscitation_viability = "not_applicable"
+    else:
+        occupant_next_state = "nominal"
+        vitals_status = "nominal"
+        resuscitation_viability = "not_applicable"
+
+    exchanges_gas = (
+        next_med_status != "deceased"
+        and next_consciousness == "awake"
+        and spec.classification == "biological"
+    )
+    if next_med_status != "deceased" and next_consciousness == "awake":
+        occ_o2 = spec.o2_rate_awake_mol_s
+        occ_co2 = spec.co2_rate_awake_mol_s
+        occ_heat = spec.metabolic_heat_awake_w
+    else:
+        occ_o2 = 0.0
+        occ_co2 = 0.0
+        occ_heat = 0.0
+
+    return CryopodStep(
+        pod_id=pod_id,
+        occupant_id=occupant_id,
+        pod_next_state=next_pod_state,
+        next_temp_k=next_temp,
+        next_containment_integrity=next_integrity,
+        next_awakening_progress=next_awakening_progress,
+        requested_power_w=requested_power_w,
+        delivered_power_w=delivered_power_w,
+        heat_transfer_to_coolant_w=heat_to_coolant_w,
+        spacecraft_thermal_delta_w=spacecraft_thermal_delta_w,
+        pod_fault_code=next_fault_code,
+        occupant_next_state=occupant_next_state,
+        occupant_medical_status=next_med_status,
+        occupant_consciousness_state=next_consciousness,
+        occupant_vitals_status=vitals_status,
+        occupant_resuscitation_viability=resuscitation_viability,
+        occupant_medical_stress=next_stress,
+        occupant_cause_of_death=next_cause,
+        occupant_o2_mol_s=occ_o2,
+        occupant_co2_mol_s=occ_co2,
+        occupant_heat_w=occ_heat,
+        occupant_exchanges_gas=exchanges_gas,
+    )
+
+
+def _step_passive_pod_temp(
+    t_pod: float,
+    t_hab: float,
+    q_leak_in_w: float,
+    dt: float,
+) -> float:
+    """Advance cryopod internal temperature passively toward habitat temperature."""
+    candidate = t_pod + (q_leak_in_w * dt / CRYOPOD_THERMAL_CAPACITY_J_K)
+    return max(min(t_pod, t_hab), min(max(t_pod, t_hab), candidate))
+
+
 def compute_solar_step(state: StateSnapshot) -> SolarStep:
     """Compute solar array output power and operating state."""
     solar = state.components["solar_array"]
@@ -446,6 +791,9 @@ def compute_electrical_step(
         "co2_scrubber": co2_req.requested_power_w,
         "thruster": thruster_req.requested_power_w,
     }
+    for comp_id, comp in sorted(state.components.items()):
+        if comp.component_type == "cryopod":
+            requested_map[comp_id] = _cryopod_requested_power_w(state, comp)
     connected_loads = state.connected_targets("power_bus", "power")
     requested_device_w = sum(
         requested_map.get(target_id, 0.0) for target_id in connected_loads
@@ -652,9 +1000,16 @@ def compute_thermal_step(state: StateSnapshot, dt: float) -> ThermalStep:
     thruster_step = compute_thruster_step(state, dt, allocation_factor=alpha)
     radiator_step = compute_radiator_step(state, dt)
 
-    habitat = state.components["habitat"]
-    crew_count = int(habitat.properties["crew_count"])
-    crew_heat_w = float(crew_count) * CREW_HEAT_W_PER_CREW
+    crew_load = compute_crew_metabolic_load(state)
+    crew_heat_w = crew_load.metabolic_heat_w
+
+    cryopod_thermal_w = sum(
+        compute_cryopod_step(
+            state, cid, dt, allocation_factor=alpha
+        ).spacecraft_thermal_delta_w
+        for cid, comp in sorted(state.components.items())
+        if comp.component_type == "cryopod"
+    )
 
     total_heat_in_w = (
         elec_step.delivered_base_load_w
@@ -664,6 +1019,7 @@ def compute_thermal_step(state: StateSnapshot, dt: float) -> ThermalStep:
         + co2_step.heat_w
         + thruster_step.heat_w
         + crew_heat_w
+        + cryopod_thermal_w
     )
     thermal_j = state.resources["thermal_energy_j"]
     next_thermal_j = max(
@@ -686,7 +1042,6 @@ def compute_thermal_step(state: StateSnapshot, dt: float) -> ThermalStep:
 def compute_atmosphere_step(state: StateSnapshot, dt: float) -> AtmosphereStep:
     """Compute habitat gas conservation, ideal gas pressure, and status."""
     habitat = state.components["habitat"]
-    crew_count = int(habitat.properties["crew_count"])
     volume_m3 = float(habitat.properties["volume_m3"])
     leak_rate = float(habitat.properties["leak_rate_mol_s"])
 
@@ -694,6 +1049,7 @@ def compute_atmosphere_step(state: StateSnapshot, dt: float) -> AtmosphereStep:
     alpha = elec_step.allocation_factor
     o2_gen = compute_o2_generator_step(state, dt, allocation_factor=alpha)
     co2_scrub = compute_co2_scrubber_step(state, dt, allocation_factor=alpha)
+    crew_load = compute_crew_metabolic_load(state)
 
     o2_mol = state.resources["o2_mol"]
     co2_mol = state.resources["co2_mol"]
@@ -701,10 +1057,10 @@ def compute_atmosphere_step(state: StateSnapshot, dt: float) -> AtmosphereStep:
 
     crew_o2_used = min(
         o2_mol + o2_gen.o2_produced_mol,
-        float(crew_count) * CREW_O2_CONSUMPTION_MOL_S_PER_CREW * dt,
+        crew_load.o2_consumption_mol_s * dt,
     )
-    crew_co2_added = float(crew_count) * CREW_CO2_EXHALATION_MOL_S_PER_CREW * dt
-    crew_heat_w = float(crew_count) * CREW_HEAT_W_PER_CREW
+    crew_co2_added = crew_load.co2_exhalation_mol_s * dt
+    crew_heat_w = crew_load.metabolic_heat_w
 
     mid_o2 = max(0.0, o2_mol + o2_gen.o2_produced_mol - crew_o2_used)
     mid_co2 = max(0.0, co2_mol - co2_scrub.co2_removed_mol + crew_co2_added)
@@ -777,4 +1133,5 @@ def compute_atmosphere_step(state: StateSnapshot, dt: float) -> AtmosphereStep:
         temperature_k=next_temp_k,
         crew_heat_w=crew_heat_w,
         next_state=next_state,
+        active_biological_crew_count=crew_load.active_biological_count,
     )

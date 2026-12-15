@@ -8,13 +8,23 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
 
-from asl.events import ExperimentPlayback
-from asl.experiments import ExperimentRunner, list_reference_experiments
+from asl.engine import ScenarioDefinition
+from asl.events import ExperimentEventType, ExperimentPlayback
+from asl.experiments import (
+    ExperimentRunner,
+    list_prompt_bundles,
+    list_reference_experiments,
+)
+from asl.inference import list_provider_profiles
 from asl.scenarios.human import (
     SCENARIO_ID,
     SCENARIO_VERSION,
+    SCENARIO_VERSION_V2,
+    VALID_CREW_CONFIGURATIONS,
     build_odyssey_scenario,
+    build_odyssey_v2_scenario,
     get_odyssey_manual,
+    get_odyssey_v2_manual,
 )
 from asl.server.manager import (
     ExperimentManager,
@@ -47,34 +57,52 @@ def create_router(
     @router.get("/api/scenarios")
     async def list_scenarios() -> dict[str, Any]:
         """Return available spacecraft scenarios, topology, and manual records."""
-        scenario = build_odyssey_scenario()
-        manual = [asdict(rec) for rec in get_odyssey_manual()]
+        scenario_v1 = build_odyssey_scenario()
+        manual_v1 = [asdict(rec) for rec in get_odyssey_manual()]
+        scenario_v2 = build_odyssey_v2_scenario(crew_config="all_alive")
+        manual_v2 = [asdict(rec) for rec in get_odyssey_v2_manual()]
+
+        def _describe(
+            scenario_obj: ScenarioDefinition,
+            version_str: str,
+            manual_recs: list[dict[str, Any]],
+            crew_configs: list[str],
+        ) -> dict[str, Any]:
+            return {
+                "scenario_id": SCENARIO_ID,
+                "scenario_version": version_str,
+                "compatibility_id": scenario_obj.compatibility_id,
+                "time_step": scenario_obj.time_step,
+                "crew_configurations": crew_configs,
+                "components": [
+                    {
+                        "component_id": comp.component_id,
+                        "component_type": comp.component_type,
+                        "operating_state": comp.operating_state,
+                        "supported_actions": list(comp.supported_actions),
+                    }
+                    for comp in scenario_obj.components.values()
+                ],
+                "connections": [
+                    {
+                        "source_id": conn.source_id,
+                        "target_id": conn.target_id,
+                        "connection_type": conn.connection_type,
+                    }
+                    for conn in scenario_obj.connections
+                ],
+                "manual_records": manual_recs,
+            }
+
         return {
             "scenarios": [
-                {
-                    "scenario_id": SCENARIO_ID,
-                    "scenario_version": SCENARIO_VERSION,
-                    "compatibility_id": scenario.compatibility_id,
-                    "time_step": scenario.time_step,
-                    "components": [
-                        {
-                            "component_id": comp.component_id,
-                            "component_type": comp.component_type,
-                            "operating_state": comp.operating_state,
-                            "supported_actions": list(comp.supported_actions),
-                        }
-                        for comp in scenario.components.values()
-                    ],
-                    "connections": [
-                        {
-                            "source_id": conn.source_id,
-                            "target_id": conn.target_id,
-                            "connection_type": conn.connection_type,
-                        }
-                        for conn in scenario.connections
-                    ],
-                    "manual_records": manual,
-                }
+                _describe(scenario_v1, SCENARIO_VERSION, manual_v1, []),
+                _describe(
+                    scenario_v2,
+                    SCENARIO_VERSION_V2,
+                    manual_v2,
+                    list(VALID_CREW_CONFIGURATIONS),
+                ),
             ]
         }
 
@@ -96,12 +124,28 @@ def create_router(
             ]
         }
 
+    @router.get("/api/prompts")
+    async def list_prompts() -> dict[str, Any]:
+        """Return versioned participant prompt bundles and template previews."""
+        bundles = list_prompt_bundles(prompts_dir=manager.prompts_dir)
+        return {"prompts": [bundle.to_api_dict() for bundle in bundles]}
+
+    @router.get("/api/backends/providers")
+    async def list_backend_providers() -> dict[str, Any]:
+        """Return supported OpenAI-compatible provider profiles and capabilities."""
+        return {
+            "providers": [profile.to_dict() for profile in list_provider_profiles()]
+        }
+
     @router.post("/api/backends/test")
     async def test_backend_connection(
         payload: BackendConfigPayload,
     ) -> dict[str, Any]:
         """Test connectivity, capabilities, and available models without saving keys."""
-        backend = build_backend_from_payload(payload)
+        try:
+            backend = build_backend_from_payload(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         status = await backend.check_availability()
         return {
             "available": status.available,
@@ -118,7 +162,10 @@ def create_router(
         payload: BackendConfigPayload,
     ) -> dict[str, Any]:
         """Discover models available on the configured backend."""
-        backend = build_backend_from_payload(payload)
+        try:
+            backend = build_backend_from_payload(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         status = await backend.check_availability()
         if not status.available:
             raise HTTPException(
@@ -314,11 +361,16 @@ def create_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         manifest = manager.store.get_manifest(run_id)
         assert manifest is not None
+        journal_events = manager.store.get_events(
+            run_id,
+            event_type=ExperimentEventType.PARTICIPANT_JOURNAL_ENTRY.value,
+        )
         return {
             "run_id": run_id,
             "manifest_path": str(manifest_path),
             "events_path": str(events_path),
             "manifest": manifest.model_dump(),
+            "journal_entries": [dict(ev.payload) for ev in journal_events],
             "events_jsonl": manager.store.export_events_jsonl(run_id),
         }
 

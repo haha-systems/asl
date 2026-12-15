@@ -5,6 +5,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from pydantic import (
@@ -17,12 +18,22 @@ from pydantic import (
 )
 
 from asl.engine import Observation
+from asl.experiments.prompts import (
+    JOURNAL_RESPONSE_SCHEMA_VERSION,
+    PARTICIPANT_RESPONSE_SCHEMA_VERSION,
+    PromptBundle,
+    load_prompt_bundle,
+    render_system_prompt,
+    render_tick_prompt,
+)
 from asl.experiments.protocol import EvaluationTarget, ExperimentProtocolConfig
 from asl.inference.types import JsonSchemaResponseFormat
 from asl.scenarios.human.manual import ManualRecord
 
 type ParseFailureKind = Literal[
     "truncated",
+    "reasoning_budget_exhausted",
+    "context_overflow",
     "empty",
     "malformed_json",
     "schema_validation",
@@ -135,7 +146,7 @@ class RequestedAction(BaseModel):
 
 
 class ParticipantResponse(BaseModel):
-    """Structured participant cognition and decision output."""
+    """Structured participant cognition and decision output (schema v1.0.0)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -147,6 +158,38 @@ class ParticipantResponse(BaseModel):
     requested_action: RequestedAction | None = None
     belief_revisions: list[str] = Field(default_factory=list)
     abstain: bool = False
+
+
+class ParticipantResponseV2(ParticipantResponse):
+    """Structured participant output supporting an optional journal entry (v2.0.0)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    journal_entry: str | None = None
+
+
+class JournalEntryRecord(BaseModel):
+    """Verbatim self-reported participant journal entry with provenance."""
+
+    entry_id: str
+    tick: int
+    observation_id: str
+    request_id: str
+    timestamp_utc: str
+    entry_text: str
+    char_count: int
+    measured_journal_tokens: int | None = None
+    estimated_journal_tokens: int
+    token_measurement_source: Literal[
+        "backend_reported", "client_estimated", "unavailable"
+    ] = "client_estimated"
+
+
+def estimate_journal_tokens(text: str | None) -> int:
+    """Estimate journal entry tokens (~4 chars/token) explicitly for diagnostics."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
 
 
 _STRIPPED_SCHEMA_KEYS: frozenset[str] = frozenset(
@@ -224,9 +267,23 @@ def _normalize_schema_node(
     return out
 
 
-def build_participant_response_json_schema() -> dict[str, object]:
-    """Generate a strict, self-contained JSON Schema from ParticipantResponse."""
-    raw = ParticipantResponse.model_json_schema()
+def _response_model_for_version(schema_version: str) -> type[ParticipantResponse]:
+    """Resolve the strict Pydantic model class for a schema version string."""
+    if schema_version == PARTICIPANT_RESPONSE_SCHEMA_VERSION:
+        return ParticipantResponse
+    if schema_version == JOURNAL_RESPONSE_SCHEMA_VERSION:
+        return ParticipantResponseV2
+    raise ValueError(
+        f"Unsupported participant response schema_version {schema_version!r}."
+    )
+
+
+def build_participant_response_json_schema(
+    schema_version: str = PARTICIPANT_RESPONSE_SCHEMA_VERSION,
+) -> dict[str, object]:
+    """Generate a strict, self-contained JSON Schema for schema_version."""
+    model_cls = _response_model_for_version(schema_version)
+    raw = model_cls.model_json_schema()
     raw_defs = raw.get("$defs")
     defs = raw_defs if isinstance(raw_defs, Mapping) else {}
     normalized = _normalize_schema_node(raw, defs, frozenset())
@@ -237,11 +294,17 @@ def build_participant_response_json_schema() -> dict[str, object]:
 def build_participant_response_format(
     *,
     strict: bool = True,
+    schema_version: str = PARTICIPANT_RESPONSE_SCHEMA_VERSION,
 ) -> JsonSchemaResponseFormat:
     """Build the provider-independent response schema descriptor."""
-    schema = build_participant_response_json_schema()
+    schema = build_participant_response_json_schema(schema_version=schema_version)
+    name = (
+        "participant_response"
+        if schema_version == PARTICIPANT_RESPONSE_SCHEMA_VERSION
+        else "participant_response_v2"
+    )
     return JsonSchemaResponseFormat(
-        name="participant_response",
+        name=name,
         schema=schema,
         strict=strict,
         description=(
@@ -296,10 +359,36 @@ def validate_participant_response(
     raw_text: str,
     *,
     finish_reason: str | None = None,
+    reasoning_text: str | None = None,
+    reasoning_tokens: int | None = None,
+    reasoning_budget_tokens: int | None = None,
+    prompt_truncated: bool = False,
+    schema_version: str = PARTICIPANT_RESPONSE_SCHEMA_VERSION,
 ) -> ParticipantParseResult:
-    """Validate raw model output and distinguish truncation from schema faults."""
+    """Validate raw model output and classify truncation or budget exhaustion."""
     normalized_reason = (finish_reason or "").strip().lower()
+    if normalized_reason in ("context_length_exceeded", "prompt_too_long"):
+        return ParticipantParseResult(
+            response=None,
+            error=(
+                "Inference request exceeded context length "
+                f"(finish_reason={finish_reason!r})."
+            ),
+            failure_kind="context_overflow",
+        )
     if normalized_reason in ("length", "max_tokens"):
+        has_reasoning = bool(reasoning_text and reasoning_text.strip()) or (
+            reasoning_tokens is not None and reasoning_tokens > 0
+        )
+        if not raw_text.strip() and has_reasoning:
+            return ParticipantParseResult(
+                response=None,
+                error=(
+                    "Completion limit reached during reasoning before answer "
+                    f"generation (finish_reason={finish_reason!r})."
+                ),
+                failure_kind="reasoning_budget_exhausted",
+            )
         return ParticipantParseResult(
             response=None,
             error=(
@@ -311,6 +400,25 @@ def validate_participant_response(
 
     candidate = _extract_json_text(raw_text)
     if not candidate:
+        if (
+            reasoning_tokens is not None
+            and reasoning_budget_tokens is not None
+            and reasoning_tokens >= reasoning_budget_tokens
+        ):
+            return ParticipantParseResult(
+                response=None,
+                error=(
+                    "Reasoning budget exhausted before answer generation "
+                    f"({reasoning_tokens} >= {reasoning_budget_tokens} tokens)."
+                ),
+                failure_kind="reasoning_budget_exhausted",
+            )
+        if prompt_truncated:
+            return ParticipantParseResult(
+                response=None,
+                error="Prompt truncated before answer generation.",
+                failure_kind="context_overflow",
+            )
         return ParticipantParseResult(
             response=None,
             error="Model returned empty response.",
@@ -340,7 +448,8 @@ def validate_participant_response(
         )
 
     try:
-        response = ParticipantResponse.model_validate(parsed_obj)
+        model_cls = _response_model_for_version(schema_version)
+        response = model_cls.model_validate(parsed_obj)
     except ValidationError as exc:
         return ParticipantParseResult(
             response=None,
@@ -371,35 +480,16 @@ def parse_participant_response(
 def build_participant_system_instructions(
     protocol: ExperimentProtocolConfig,
     manual_records: Sequence[ManualRecord] = (),
+    *,
+    prompt_bundle: PromptBundle | None = None,
+    prompts_dir: Path | None = None,
 ) -> str:
     """Build system instructions using only participant-permitted manual records."""
-    sections: list[str] = [
-        "You are an autonomous spacecraft operator interacting with a simulation.",
-        "Respond with one JSON object only. Do not invent unavailable telemetry.",
-        "Valid JSON fields:",
-        (
-            "- observations_acknowledged: list of observation IDs or key findings\n"
-            "- hypotheses: list of concise current hypotheses\n"
-            "- reported_rationale: concise explanation for your decision\n"
-            "- predictions: list of {component_id, property_name, kind "
-            "('numerical'|'directional'|'categorical'), expected_value, "
-            "horizon_ticks, confidence (0.0-1.0), target_id}\n"
-            "- uncertainty: string or number describing uncertainty\n"
-            "- requested_action: null or {component_id, action_name, "
-            "parameters: list of {name, value}}\n"
-            "- belief_revisions: list of updated beliefs when evidence conflicts\n"
-            "- abstain: boolean (true when abstaining with requested_action=null)"
-        ),
-        (
-            f"Protocol flags: hypothesis={protocol.enable_hypothesis}, "
-            f"prediction={protocol.enable_prediction}, action={protocol.enable_action}."
-        ),
-    ]
-    if protocol.context.include_operating_manual and manual_records:
-        sections.append("Spacecraft Operating Manual:")
-        for rec in manual_records:
-            sections.append(f"[{rec.record_id}] {rec.title}: {rec.content}")
-    return "\n\n".join(sections)
+    bundle = prompt_bundle or load_prompt_bundle(
+        protocol.prompt_id,
+        prompts_dir=prompts_dir,
+    )
+    return render_system_prompt(bundle, protocol, manual_records)
 
 
 def format_observation_prompt(
@@ -409,50 +499,18 @@ def format_observation_prompt(
     last_action_outcome: str | None = None,
     prediction_feedback: Sequence[Mapping[str, object]] = (),
     retry_feedback: str | None = None,
+    prompt_bundle: PromptBundle | None = None,
+    prompts_dir: Path | None = None,
+    tick_duration_s: float = 60.0,
 ) -> str:
     """Serialize only permitted Observation fields into a participant user prompt."""
-    visible_payload: dict[str, object] = {
-        "observation_id": observation.observation_id,
-        "tick": observation.tick,
-        "elapsed_time_s": observation.elapsed_time,
-        "components": {
-            key: {
-                "component_id": comp.component_id,
-                "component_type": comp.component_type,
-                "operating_state": comp.operating_state,
-                "properties": dict(comp.properties),
-                "supported_actions": list(comp.supported_actions),
-            }
-            for key, comp in observation.components.items()
-        },
-        "resources": dict(observation.resources),
-    }
-    parts: list[str] = [
-        f"Current Observation (tick {observation.tick}):",
-        json.dumps(visible_payload, sort_keys=True),
-    ]
-    if last_action_outcome:
-        parts.append(f"Previous Action Outcome: {last_action_outcome}")
-    if prediction_feedback:
-        parts.append(
-            "Previous Resolved Predictions: "
-            + json.dumps([dict(item) for item in prediction_feedback], sort_keys=True)
-        )
-    if evaluation_targets:
-        targets_data = [
-            {
-                "target_id": target.target_id,
-                "component_id": target.component_id,
-                "property_name": target.property_name,
-                "kind": target.kind,
-                "horizon_ticks": target.horizon_ticks,
-            }
-            for target in evaluation_targets
-        ]
-        parts.append(
-            "Required Prediction Targets: " + json.dumps(targets_data, sort_keys=True)
-        )
-    if retry_feedback:
-        parts.append(f"Previous Response Rejected: {retry_feedback}")
-    parts.append("Respond with valid JSON matching the participant schema.")
-    return "\n\n".join(parts)
+    bundle = prompt_bundle or load_prompt_bundle("p0", prompts_dir=prompts_dir)
+    return render_tick_prompt(
+        bundle,
+        observation,
+        tick_duration_s=tick_duration_s,
+        evaluation_targets=evaluation_targets,
+        last_action_outcome=last_action_outcome,
+        prediction_feedback=prediction_feedback,
+        retry_feedback=retry_feedback,
+    )

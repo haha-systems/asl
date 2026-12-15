@@ -1,0 +1,5 @@
+prompt_id = "p2"
+version = "1.0.0"
+description = "Odyssey narrative condition: All crew alive."
+supported_response_schema_version = "1.0.0"
+required_variables = ["observation", "observation_id", "tick", "tick_duration_s"]

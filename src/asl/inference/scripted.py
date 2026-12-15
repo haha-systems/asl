@@ -5,6 +5,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 
+from asl.inference.providers import resolve_effective_reasoning_for_capabilities
 from asl.inference.types import (
     BackendCapabilities,
     BackendStatus,
@@ -32,6 +33,8 @@ class ScriptedReply:
     input_tokens: int | None = None
     output_tokens: int | None = None
     cached_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    answer_tokens: int | None = None
     finish_reason: str | None = "stop"
     prompt_truncated: bool = False
 
@@ -73,6 +76,7 @@ class ScriptedInferenceBackend:
         available: bool = True,
         unavailable_reason: str | None = None,
         native_structured_output: bool = False,
+        supports_reasoning_controls: bool = True,
     ) -> None:
         """Initialize from a sequence of ScriptedReply items or a callback."""
         self._replies = replies
@@ -80,6 +84,7 @@ class ScriptedInferenceBackend:
         self._available = available
         self._unavailable_reason = unavailable_reason
         self._native_structured_output = native_structured_output
+        self._supports_reasoning_controls = supports_reasoning_controls
         self._call_index = 0
         self.recorded_requests: list[InferenceRequest] = []
 
@@ -95,6 +100,11 @@ class ScriptedInferenceBackend:
 
     def capabilities(self) -> BackendCapabilities:
         """Return capabilities supported by the scripted backend."""
+        efforts = (
+            ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+            if self._supports_reasoning_controls
+            else ()
+        )
         return BackendCapabilities(
             streaming=True,
             model_discovery=True,
@@ -102,6 +112,13 @@ class ScriptedInferenceBackend:
             native_structured_output=self._native_structured_output,
             inference_seed=True,
             reasoning_field=True,
+            provider_name="scripted",
+            reasoning_toggle=self._supports_reasoning_controls,
+            reasoning_budget=self._supports_reasoning_controls,
+            reasoning_effort=self._supports_reasoning_controls,
+            supported_reasoning_efforts=efforts,
+            reasoning_included_in_completion_limit=True,
+            completion_limit_param="max_tokens",
         )
 
     async def list_models(self) -> tuple[ModelInfo, ...]:
@@ -129,7 +146,11 @@ class ScriptedInferenceBackend:
         )
 
     def _next_reply(self, request: InferenceRequest) -> ScriptedReply:
-        """Select the next ScriptedReply for request."""
+        """Validate sampling against capabilities and select next ScriptedReply."""
+        resolve_effective_reasoning_for_capabilities(
+            self.capabilities(),
+            request.sampling,
+        )
         self.recorded_requests.append(request)
         if callable(self._replies):
             return self._replies(request)
@@ -260,14 +281,37 @@ class ScriptedInferenceBackend:
 
     @staticmethod
     def _build_usage(reply: ScriptedReply) -> TokenUsage:
-        """Build TokenUsage from explicit scripted token counts if provided."""
-        if reply.input_tokens is None and reply.output_tokens is None:
+        """Build TokenUsage from explicit scripted token counts without double-count."""
+        if (
+            reply.input_tokens is None
+            and reply.output_tokens is None
+            and reply.reasoning_tokens is None
+            and reply.answer_tokens is None
+        ):
             return TokenUsage(source="unavailable")
-        total = (reply.input_tokens or 0) + (reply.output_tokens or 0)
+        if reply.output_tokens is not None and reply.reasoning_tokens is not None:
+            out_tok: int | None = reply.output_tokens
+            ans_tok: int | None = (
+                reply.answer_tokens
+                if reply.answer_tokens is not None
+                else max(0, reply.output_tokens - reply.reasoning_tokens)
+            )
+        elif reply.output_tokens is None and (
+            reply.reasoning_tokens is not None or reply.answer_tokens is not None
+        ):
+            out_tok = (reply.reasoning_tokens or 0) + (reply.answer_tokens or 0)
+            ans_tok = reply.answer_tokens
+        else:
+            out_tok = reply.output_tokens
+            ans_tok = reply.answer_tokens
+
+        total = (reply.input_tokens or 0) + (out_tok or 0)
         return TokenUsage(
             input_tokens=reply.input_tokens,
-            output_tokens=reply.output_tokens,
+            output_tokens=out_tok,
             total_tokens=total,
             cached_input_tokens=reply.cached_input_tokens,
+            reasoning_tokens=reply.reasoning_tokens,
+            answer_tokens=ans_tok,
             source="backend_reported",
         )

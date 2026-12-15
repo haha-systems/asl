@@ -11,6 +11,7 @@ import type {
   ExperimentManifest,
   ExperimentSummary,
   InterventionRequest,
+  PromptBundleDescriptor,
   RecordedPlayback,
   ReferenceExperimentDescriptor,
   ScenarioDescriptor,
@@ -25,6 +26,7 @@ export interface TelemetryHistoryPoint {
 export interface ExperimentStoreState {
   scenarios: ScenarioDescriptor[];
   referenceExperiments: ReferenceExperimentDescriptor[];
+  prompts: PromptBundleDescriptor[];
   experiments: ExperimentManifest[];
   activeRunId: string | null;
   activeSummary: ExperimentSummary | null;
@@ -40,6 +42,7 @@ export interface ExperimentStoreState {
 
 const DEFAULT_BACKEND: BackendConfigPayload = {
   backend_type: "scripted",
+  provider: "generic",
   base_url: "http://127.0.0.1:8080/v1",
   model_id: "",
   api_key: null,
@@ -52,6 +55,7 @@ const DEFAULT_BACKEND: BackendConfigPayload = {
 let state: ExperimentStoreState = {
   scenarios: [],
   referenceExperiments: [],
+  prompts: [],
   experiments: [],
   activeRunId: null,
   activeSummary: null,
@@ -183,6 +187,7 @@ function handleIncomingEvent(runId: string, event: ExperimentEvent): void {
     event.event_type === "experiment_failed" ||
     event.event_type === "experiment_budget_exhausted" ||
     event.event_type === "prediction_evaluated" ||
+    event.event_type === "participant_journal_entry" ||
     event.event_type === "checkpoint_created" ||
     event.event_type === "researcher_intervention"
   ) {
@@ -220,12 +225,13 @@ export const experimentStore = {
 
   async initialize(): Promise<void> {
     try {
-      const [scenarios, referenceExperiments, experiments] = await Promise.all([
+      const [scenarios, referenceExperiments, prompts, experiments] = await Promise.all([
         aslApi.listScenarios(),
         aslApi.listReferenceExperiments(),
+        aslApi.listPrompts(),
         aslApi.listExperiments(),
       ]);
-      setState({ scenarios, referenceExperiments, experiments, error: null });
+      setState({ scenarios, referenceExperiments, prompts, experiments, error: null });
       const active = experiments.find((exp) => exp.is_active) ?? experiments[0];
       if (active && !state.activeRunId) {
         await this.selectExperiment(active.run_id);
@@ -290,6 +296,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -317,6 +324,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -333,6 +341,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -349,6 +358,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -365,6 +375,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -381,6 +392,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -404,6 +416,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -431,6 +444,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -455,6 +469,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -471,6 +486,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -503,6 +519,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 
@@ -522,6 +539,7 @@ export const experimentStore = {
         busyAction: null,
         error: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   },
 

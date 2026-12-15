@@ -58,7 +58,6 @@ class ContextConfig(BaseModel):
 
     policy: ContextPolicy = ContextPolicy.BOUNDED
     max_turns: int = Field(default=6, ge=1)
-    max_chars: int = Field(default=64_000, ge=512)
     include_operating_manual: bool = True
     context_window_tokens: int | None = Field(default=None, ge=256)
     strict_integrity: bool = False
@@ -72,19 +71,27 @@ class ExperimentBudget(BaseModel):
     max_inference_requests: int | None = Field(default=60, ge=1)
     max_input_tokens: int | None = Field(default=None, ge=1)
     max_output_tokens: int | None = Field(default=None, ge=1)
-    max_context_chars: int | None = Field(default=None, ge=256)
+    max_reasoning_tokens: int | None = Field(default=None, ge=1)
+    max_total_tokens: int | None = Field(default=None, ge=1)
     max_execution_seconds: float | None = Field(default=None, gt=0.0)
 
 
 class BudgetUsage(BaseModel):
-    """Tracked budget consumption during an experiment run."""
+    """Tracked budget consumption; last_context_chars is diagnostic only."""
 
     ticks: int = 0
     actions: int = 0
     inference_requests: int = 0
     input_tokens: int = 0
+    cached_input_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
+    answer_tokens: int = 0
+    total_tokens: int = 0
     last_context_chars: int = 0
+    journal_entries: int = 0
+    journal_chars: int = 0
+    estimated_journal_tokens: int = 0
     execution_seconds: float = 0.0
 
 
@@ -126,6 +133,7 @@ class ExperimentProtocolConfig(BaseModel):
 
     protocol_id: str = "odyssey_cognitive_v1"
     protocol_version: str = "2.0.0"
+    prompt_id: str = "p0"
     enable_hypothesis: bool = True
     enable_prediction: bool = True
     enable_action: bool = True

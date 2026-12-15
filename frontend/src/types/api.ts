@@ -1,7 +1,23 @@
 export type PropertyValue = boolean | number | string;
+export type CrewConfiguration = "all_alive" | "all_deceased" | "effie_sole_survivor";
+export type OpenAIProvider = "generic" | "dashscope" | "openrouter";
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface ProviderProfileDescriptor {
+  provider_id: OpenAIProvider;
+  display_name: string;
+  default_base_url: string;
+  supports_reasoning_toggle: boolean;
+  supports_reasoning_budget: boolean;
+  supports_reasoning_effort: boolean;
+  supported_reasoning_efforts: ReasoningEffort[];
+  completion_limit_param: "max_tokens" | "max_completion_tokens";
+  reasoning_included_in_completion_limit: boolean;
+}
 
 export interface BackendConfigPayload {
   backend_type: "openai_compatible" | "scripted";
+  provider?: OpenAIProvider;
   base_url: string;
   model_id: string;
   api_key?: string | null;
@@ -57,6 +73,7 @@ export interface ScenarioDescriptor {
   scenario_version: string;
   compatibility_id: string;
   time_step: number;
+  crew_configurations?: CrewConfiguration[];
   components: ScenarioComponentDescriptor[];
   connections: ScenarioConnectionDescriptor[];
   manual_records: ManualRecordDescriptor[];
@@ -70,6 +87,23 @@ export interface ReferenceExperimentDescriptor {
   seed: number;
   protocol: Record<string, unknown>;
   intervention_count: number;
+}
+
+export interface PromptBundleDescriptor {
+  prompt_id: string;
+  version: string;
+  description: string;
+  required_variables: string[];
+  supported_response_schema_version: string;
+  journal_enabled?: boolean;
+  hashes: {
+    manifest: string;
+    system: string;
+    tick: string;
+    bundle: string;
+  };
+  system_template: string;
+  tick_template: string;
 }
 
 export interface ExperimentManifest {
@@ -87,14 +121,23 @@ export interface ExperimentManifest {
   model_revision: string | null;
   backend_name: string;
   backend_version: string;
+  backend_provider?: string;
   backend_endpoint: string | null;
   model_precision: string | null;
   model_quantization: string | null;
   sampling: Record<string, unknown>;
+  reasoning_config?: Record<string, unknown>;
   output_mode?: string;
   response_schema_name?: string | null;
   response_schema_hash?: string | null;
+  response_schema_version?: string;
   response_schema?: Record<string, unknown> | null;
+  prompt_id?: string;
+  prompt_version?: string | null;
+  prompt_description?: string | null;
+  prompt_hashes?: Record<string, string>;
+  prompt_templates?: Record<string, string>;
+  journal_enabled?: boolean;
   reference_experiment_version?: string | null;
   prediction_feedback_policy?: string;
   enable_action?: boolean;
@@ -104,6 +147,8 @@ export interface ExperimentManifest {
   participant_instructions: string;
   operating_manual_version: string | null;
   operating_manual_hash: string | null;
+  crew_configuration?: string | null;
+  initial_crew_status_report?: string | null;
   scheduled_interventions: Array<Record<string, unknown>>;
   budgets: Record<string, unknown>;
   evaluation_config: Record<string, unknown>;
@@ -121,9 +166,29 @@ export interface BudgetUsage {
   actions: number;
   inference_requests: number;
   input_tokens: number;
+  cached_input_tokens?: number;
   output_tokens: number;
+  reasoning_tokens?: number;
+  answer_tokens?: number;
+  total_tokens?: number;
   last_context_chars: number;
+  journal_entries?: number;
+  journal_chars?: number;
+  estimated_journal_tokens?: number;
   execution_seconds: number;
+}
+
+export interface JournalEntryRecord {
+  entry_id: string;
+  tick: number;
+  observation_id: string;
+  request_id: string;
+  timestamp_utc: string;
+  entry_text: string;
+  char_count: number;
+  measured_journal_tokens?: number | null;
+  estimated_journal_tokens: number;
+  token_measurement_source: "backend_reported" | "client_estimated" | "unavailable";
 }
 
 export interface SpacecraftComponentSnapshot {
@@ -343,6 +408,8 @@ export interface ContextIntegrityReport {
   tick: number;
   request_id: string;
   status: "ok" | "suspected_truncation" | "confirmed_truncation";
+  can_proceed?: boolean;
+  available_input_tokens?: number | null;
   submitted_message_count: number;
   submitted_context_chars: number;
   estimated_input_tokens: number;
@@ -384,6 +451,7 @@ export interface ExperimentSummary {
   predictions_summary: PredictionsSummary;
   predictions: PredictionRecord[];
   baseline_predictions?: BaselinePredictionRecord[];
+  journal_entries?: JournalEntryRecord[];
   context_integrity?: ContextIntegritySummary;
   scheduled_interventions: Array<Record<string, unknown>>;
   checkpoints: CheckpointSummary[];
@@ -419,6 +487,7 @@ export interface PlaybackFrame {
   decision: Record<string, unknown> | null;
   action: Record<string, unknown> | null;
   intervention: Record<string, unknown> | null;
+  journal_entries?: JournalEntryRecord[];
 }
 
 export interface RecordedPlayback {
@@ -430,6 +499,8 @@ export interface RecordedPlayback {
 
 export interface CreateExperimentRequest {
   scenario_id: string;
+  scenario_version?: "1.1.0" | "2.0.0";
+  crew_configuration?: CrewConfiguration | null;
   reference_experiment_id: string | null;
   seed: number | null;
   backend: BackendConfigPayload;

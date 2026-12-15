@@ -8,11 +8,16 @@ from dataclasses import dataclass
 
 import httpx
 
+from asl.inference.providers import (
+    build_provider_completion_params,
+    get_provider_profile,
+)
 from asl.inference.types import (
     BackendCapabilities,
     BackendStatus,
     InferenceCancelledError,
     InferenceConnectionError,
+    InferenceContextOverflowError,
     InferenceMetrics,
     InferenceRequest,
     InferenceResponseError,
@@ -20,6 +25,7 @@ from asl.inference.types import (
     InferenceSchemaError,
     InferenceTimeoutError,
     ModelInfo,
+    OpenAIProvider,
     StreamChunk,
     TokenUsage,
 )
@@ -45,10 +51,16 @@ class OpenAICompatibleConfig:
     timeout_s: float = 60.0
     context_limit_tokens: int | None = None
     native_structured_output: bool = False
+    provider: OpenAIProvider = "generic"
+
+    def __post_init__(self) -> None:
+        """Validate provider profile selection eagerly."""
+        get_provider_profile(self.provider)
 
     def sanitized_dict(self) -> dict[str, object]:
         """Return configuration without exposing any secret API credentials."""
         return {
+            "provider": self.provider,
             "base_url": self.base_url,
             "model_id": self.model_id,
             "has_api_key": bool(self.api_key),
@@ -115,49 +127,88 @@ def _parse_model_entry(entry: object) -> ModelInfo | None:
     )
 
 
+_CONTEXT_OVERFLOW_KEYWORDS: tuple[str, ...] = (
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "prompt_too_long",
+    "too many tokens",
+    "context window",
+)
+
+
+def _is_context_overflow(status_code: int, error_body: str) -> bool:
+    """Return True when HTTP 400/413/422 signals context length overflow."""
+    if status_code not in (400, 413, 422):
+        return False
+    lowered = error_body.lower()
+    return any(keyword in lowered for keyword in _CONTEXT_OVERFLOW_KEYWORDS)
+
+
+def _is_int(value: object) -> int | None:
+    """Return int if value is a non-boolean int, else None."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
 def _extract_usage(payload: dict[str, object]) -> TokenUsage:
-    """Extract backend-reported token usage without estimating missing fields."""
+    """Extract backend-reported token usage without double-counting reasoning."""
     usage_raw = payload.get("usage")
     if not isinstance(usage_raw, dict):
         return TokenUsage(source="unavailable")
-    prompt_tokens = usage_raw.get("prompt_tokens")
-    completion_tokens = usage_raw.get("completion_tokens")
-    total_tokens = usage_raw.get("total_tokens")
-    in_tok = (
-        prompt_tokens
-        if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool)
-        else None
-    )
-    out_tok = (
-        completion_tokens
-        if isinstance(completion_tokens, int)
-        and not isinstance(completion_tokens, bool)
-        else None
-    )
-    tot_tok = (
-        total_tokens
-        if isinstance(total_tokens, int) and not isinstance(total_tokens, bool)
-        else None
-    )
+
+    in_tok = _is_int(usage_raw.get("prompt_tokens"))
+    out_tok = _is_int(usage_raw.get("completion_tokens"))
+    tot_tok = _is_int(usage_raw.get("total_tokens"))
+
     cached_tok: int | None = None
     prompt_details = usage_raw.get("prompt_tokens_details")
     if isinstance(prompt_details, dict):
-        ct = prompt_details.get("cached_tokens")
-        if isinstance(ct, int) and not isinstance(ct, bool):
-            cached_tok = ct
+        cached_tok = _is_int(prompt_details.get("cached_tokens"))
     if cached_tok is None:
         for alt_key in ("prompt_cache_hit_tokens", "cached_tokens"):
-            ct = usage_raw.get(alt_key)
-            if isinstance(ct, int) and not isinstance(ct, bool):
-                cached_tok = ct
+            cached_tok = _is_int(usage_raw.get(alt_key))
+            if cached_tok is not None:
                 break
-    if in_tok is None and out_tok is None and tot_tok is None:
+
+    reasoning_tok: int | None = None
+    explicit_answer_tok: int | None = None
+    completion_details = usage_raw.get("completion_tokens_details")
+    if isinstance(completion_details, dict):
+        reasoning_tok = _is_int(completion_details.get("reasoning_tokens"))
+        explicit_answer_tok = _is_int(completion_details.get("answer_tokens"))
+    if reasoning_tok is None:
+        reasoning_tok = _is_int(usage_raw.get("reasoning_tokens"))
+    if explicit_answer_tok is None:
+        explicit_answer_tok = _is_int(usage_raw.get("answer_tokens"))
+
+    if explicit_answer_tok is not None:
+        answer_tok: int | None = explicit_answer_tok
+        if out_tok is None and reasoning_tok is not None:
+            out_tok = reasoning_tok + explicit_answer_tok
+    elif out_tok is not None and reasoning_tok is not None:
+        # DashScope and OpenRouter report reasoning_tokens inside completion_tokens.
+        answer_tok = max(0, out_tok - reasoning_tok)
+    else:
+        answer_tok = None
+
+    if (
+        in_tok is None
+        and out_tok is None
+        and tot_tok is None
+        and reasoning_tok is None
+        and answer_tok is None
+    ):
         return TokenUsage(source="unavailable")
+
     return TokenUsage(
         input_tokens=in_tok,
         output_tokens=out_tok,
         total_tokens=tot_tok,
         cached_input_tokens=cached_tok,
+        reasoning_tokens=reasoning_tok,
+        answer_tokens=answer_tok,
         source="backend_reported",
     )
 
@@ -208,7 +259,8 @@ class OpenAICompatibleBackend:
         return self._config
 
     def capabilities(self) -> BackendCapabilities:
-        """Return capabilities exposed by OpenAI-compatible HTTP servers."""
+        """Return capabilities exposed by the configured OpenAI-compatible server."""
+        profile = get_provider_profile(self._config.provider)
         return BackendCapabilities(
             streaming=True,
             model_discovery=True,
@@ -216,6 +268,15 @@ class OpenAICompatibleBackend:
             native_structured_output=self._config.native_structured_output,
             inference_seed=True,
             reasoning_field=True,
+            provider_name=profile.provider_id,
+            reasoning_toggle=profile.supports_reasoning_toggle,
+            reasoning_budget=profile.supports_reasoning_budget,
+            reasoning_effort=profile.supports_reasoning_effort,
+            supported_reasoning_efforts=profile.supported_reasoning_efforts,
+            reasoning_included_in_completion_limit=(
+                profile.reasoning_included_in_completion_limit
+            ),
+            completion_limit_param=profile.completion_limit_param,
         )
 
     def _headers(self) -> dict[str, str]:
@@ -305,7 +366,11 @@ class OpenAICompatibleBackend:
         stream: bool,
         include_stream_usage: bool = True,
     ) -> dict[str, object]:
-        """Construct a chat completions JSON body from InferenceRequest."""
+        """Construct a provider-validated chat completions JSON body."""
+        effective = build_provider_completion_params(
+            self._config.provider,
+            request.sampling,
+        )
         payload: dict[str, object] = {
             "model": request.model_id or self._config.model_id,
             "messages": [
@@ -313,9 +378,9 @@ class OpenAICompatibleBackend:
             ],
             "temperature": request.sampling.temperature,
             "top_p": request.sampling.top_p,
-            "max_tokens": request.sampling.max_tokens,
             "stream": stream,
         }
+        payload.update(effective.provider_request_params)
         if request.sampling.seed is not None:
             payload["seed"] = request.sampling.seed
         if request.sampling.stop:
@@ -379,6 +444,11 @@ class OpenAICompatibleBackend:
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         if response.status_code >= 400:
+            if _is_context_overflow(response.status_code, response.text):
+                raise InferenceContextOverflowError(
+                    "Inference server rejected request due to context length overflow "
+                    f"(HTTP {response.status_code}): {response.text[:300]}"
+                )
             has_rf = "response_format" in payload
             if _is_schema_rejection(
                 response.status_code,
@@ -476,6 +546,12 @@ class OpenAICompatibleBackend:
                                 "utf-8",
                                 errors="replace",
                             )
+                            if _is_context_overflow(response.status_code, error_body):
+                                raise InferenceContextOverflowError(
+                                    "Inference server rejected request due to context "
+                                    f"length overflow (HTTP {response.status_code}): "
+                                    f"{error_body[:300]}"
+                                )
                             has_rf = "response_format" in payload
                             if _is_schema_rejection(
                                 response.status_code,
