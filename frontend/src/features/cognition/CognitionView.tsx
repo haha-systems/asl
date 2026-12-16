@@ -43,11 +43,14 @@ export function CognitionView({ observation, events }: CognitionViewProps) {
         observationId: String(p.observation_id ?? ""),
         hypotheses: p.hypotheses.map((x) => String(x)),
       });
-    } else if (ev.event_type === "participant_belief_revision" && Array.isArray(p.revisions)) {
+    } else if (
+      ev.event_type === "participant_belief_revision" &&
+      Array.isArray(p.belief_revisions)
+    ) {
       revisions.push({
         tick: ev.tick,
         observationId: String(p.observation_id ?? ""),
-        revisions: p.revisions.map((x) => String(x)),
+        revisions: p.belief_revisions.map((x) => String(x)),
       });
     } else if (ev.event_type === "action_executed" || ev.event_type === "action_rejected") {
       actions.push({

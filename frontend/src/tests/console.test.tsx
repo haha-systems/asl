@@ -1089,4 +1089,85 @@ describe("ASL Research Console", () => {
       }),
     );
   });
+
+  it("renders historical and live participant_belief_revision events using payload belief_revisions", () => {
+    const historicalEvent = {
+      schema_version: "1.0.0",
+      event_id: "ev-rev-1",
+      run_id: "run-rev-1",
+      branch_id: "main",
+      sequence_number: 1,
+      timestamp_utc: "2026-12-16T02:00:00Z",
+      tick: 3,
+      event_type: "participant_belief_revision",
+      source: "participant",
+      visibility: "participant",
+      correlation_id: "cycle-3",
+      causation_id: null,
+      component_id: null,
+      payload: {
+        observation_id: "obs-tick3-abcd",
+        belief_revisions: [
+          "Solar degradation did not drop net load; excess draw comes from bus base_load_w.",
+        ],
+      },
+    };
+
+    const ignoredMalformedEvent = {
+      ...historicalEvent,
+      event_id: "ev-rev-bad",
+      sequence_number: 2,
+      tick: 4,
+      payload: {
+        observation_id: "obs-tick4-bad",
+      },
+    };
+
+    const liveEvent = {
+      ...historicalEvent,
+      event_id: "ev-rev-2",
+      sequence_number: 3,
+      tick: 5,
+      payload: {
+        observation_id: "obs-tick5-efgh",
+        belief_revisions: [
+          "Coolant flow restoration stabilized radiator heat rejection.",
+          "Revised battery depletion ETA to > 12 ticks.",
+        ],
+      },
+    };
+
+    const { rerender } = render(
+      <CognitionView observation={null} events={[historicalEvent, ignoredMalformedEvent]} />,
+    );
+
+    expect(screen.getByText("Reported Belief Revisions (1)")).toBeInTheDocument();
+    expect(screen.getByText("Tick 3 · obs obs-tick")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Solar degradation did not drop net load; excess draw comes from bus base_load_w.",
+      ),
+    ).toBeInTheDocument();
+
+    rerender(
+      <CognitionView
+        observation={null}
+        events={[historicalEvent, ignoredMalformedEvent, liveEvent]}
+      />,
+    );
+
+    expect(screen.getByText("Reported Belief Revisions (2)")).toBeInTheDocument();
+    expect(screen.getByText("Tick 5 · obs obs-tick")).toBeInTheDocument();
+    const liveItem = screen.getByText(
+      "Coolant flow restoration stabilized radiator heat rejection.",
+    );
+    const historicalItem = screen.getByText(
+      "Solar degradation did not drop net load; excess draw comes from bus base_load_w.",
+    );
+    expect(screen.getByText("Revised battery depletion ETA to > 12 ticks.")).toBeInTheDocument();
+    // Reverse-chronological display shows live revision before earlier historical revision.
+    expect(liveItem.compareDocumentPosition(historicalItem)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
 });

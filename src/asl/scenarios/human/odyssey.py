@@ -74,6 +74,11 @@ def build_odyssey_scenario(
     time_step: float = DEFAULT_TIME_STEP_S,
     scenario_version: str = SCENARIO_VERSION,
     crew_config: CrewConfiguration | None = None,
+    battery_charge_efficiency: float = BATTERY_CHARGE_EFFICIENCY,
+    initial_electrical_energy_j: float = INITIAL_ELECTRICAL_ENERGY_J,
+    initial_solar_illumination: float = 1.0,
+    initial_base_load_w: float = BUS_BASE_LOAD_W,
+    initial_battery_net_power_w: float = 0.0,
     action_rejection_visibility: ActionRejectionVisibility = (
         ActionRejectionVisibility.GENERIC
     ),
@@ -88,12 +93,33 @@ def build_odyssey_scenario(
             time_step=time_step,
             action_rejection_visibility=action_rejection_visibility,
         )
+    if battery_charge_efficiency <= 0.0 or battery_charge_efficiency > 1.0:
+        raise ValueError(
+            "battery_charge_efficiency must be greater than 0.0 and at most 1.0."
+        )
+    if (
+        initial_electrical_energy_j < 0.0
+        or initial_electrical_energy_j > MAX_ELECTRICAL_ENERGY_J
+    ):
+        raise ValueError(
+            "initial_electrical_energy_j must be between 0.0 and capacity_j."
+        )
+    if initial_solar_illumination < 0.0 or initial_solar_illumination > 1.0:
+        raise ValueError("initial_solar_illumination must be between 0.0 and 1.0.")
+    if initial_base_load_w < 0.0:
+        raise ValueError("initial_base_load_w must be non-negative.")
+
     builder = ScenarioBuilder(
         scenario_id=SCENARIO_ID,
         scenario_version=scenario_version,
         time_step=time_step,
         conflict_policy=ConflictPolicy.REJECT,
     )
+
+    initial_solar_output_w = SOLAR_MAX_OUTPUT_W * initial_solar_illumination
+    initial_total_demand_w = initial_base_load_w + 1_186.0
+    initial_delivered_w = min(initial_total_demand_w, initial_solar_output_w)
+    initial_net_margin_w = initial_solar_output_w - initial_total_demand_w
 
     initial_temp_k = INITIAL_THERMAL_ENERGY_J / THERMAL_CAPACITY_J_K
     initial_total_mol = INITIAL_O2_MOL + INITIAL_CO2_MOL + INITIAL_N2_MOL
@@ -109,8 +135,8 @@ def build_odyssey_scenario(
             properties={
                 "max_output_w": SOLAR_MAX_OUTPUT_W,
                 "efficiency": 1.0,
-                "illumination": 1.0,
-                "output_w": SOLAR_MAX_OUTPUT_W,
+                "illumination": initial_solar_illumination,
+                "output_w": initial_solar_output_w,
             },
             internal_state={"fault_code": "none", "recoverable": True},
             supported_actions=("start", "stop"),
@@ -123,11 +149,11 @@ def build_odyssey_scenario(
                 "capacity_j": MAX_ELECTRICAL_ENERGY_J,
                 "max_charge_w": BATTERY_MAX_CHARGE_W,
                 "max_discharge_w": BATTERY_MAX_DISCHARGE_W,
-                "soc": INITIAL_ELECTRICAL_ENERGY_J / MAX_ELECTRICAL_ENERGY_J,
-                "net_power_w": 0.0,
+                "soc": initial_electrical_energy_j / MAX_ELECTRICAL_ENERGY_J,
+                "net_power_w": initial_battery_net_power_w,
             },
             internal_state={
-                "charge_efficiency": BATTERY_CHARGE_EFFICIENCY,
+                "charge_efficiency": battery_charge_efficiency,
                 "discharge_efficiency": BATTERY_DISCHARGE_EFFICIENCY,
                 "min_soc_cutoff": BATTERY_MIN_SOC_CUTOFF,
                 "overtemp_limit_k": BATTERY_OVERTEMP_LIMIT_K,
@@ -141,12 +167,12 @@ def build_odyssey_scenario(
             component_type="electrical_bus",
             operating_state="online",
             properties={
-                "base_load_w": BUS_BASE_LOAD_W,
+                "base_load_w": initial_base_load_w,
                 "max_load_w": BUS_MAX_LOAD_W,
-                "total_demand_w": 1_786.0,
-                "total_supply_w": SOLAR_MAX_OUTPUT_W,
-                "delivered_power_w": 1_786.0,
-                "net_margin_w": SOLAR_MAX_OUTPUT_W - 1_786.0,
+                "total_demand_w": initial_total_demand_w,
+                "total_supply_w": initial_solar_output_w,
+                "delivered_power_w": initial_delivered_w,
+                "net_margin_w": initial_net_margin_w,
                 "bus_voltage_v": BUS_NOMINAL_VOLTAGE_V,
             },
             internal_state={"fault_code": "none", "recoverable": True},
@@ -257,7 +283,7 @@ def build_odyssey_scenario(
     resources: tuple[ResourceSpec, ...] = (
         ResourceSpec(
             resource_id="electrical_energy_j",
-            initial_quantity=INITIAL_ELECTRICAL_ENERGY_J,
+            initial_quantity=initial_electrical_energy_j,
             min_quantity=0.0,
             max_quantity=MAX_ELECTRICAL_ENERGY_J,
         ),

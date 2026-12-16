@@ -94,6 +94,15 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
   const displayedObservation =
     activePlaybackFrame?.observation ?? exp.activeSummary?.observation ?? null;
 
+  const displayedEvents = useMemo(() => {
+    if (ws.playbackMode && exp.playback && activePlaybackFrame) {
+      return exp.playback.events.filter(
+        (ev) => ev.sequence_number <= activePlaybackFrame.sequence_number,
+      );
+    }
+    return exp.events;
+  }, [activePlaybackFrame, exp.events, exp.playback, ws.playbackMode]);
+
   const displayedComponent =
     displayedSnapshot && ws.selectedComponentId
       ? displayedSnapshot.components[ws.selectedComponentId] ?? null
@@ -152,7 +161,7 @@ export function AppShell({ autoInitialize = true }: { autoInitialize?: boolean }
           />
         );
       case "cognition":
-        return <CognitionView observation={displayedObservation} events={exp.events} />;
+        return <CognitionView observation={displayedObservation} events={displayedEvents} />;
       case "journal":
         return (
           <JournalView
